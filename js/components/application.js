@@ -70,6 +70,7 @@ function fxLoginPage(portal) {
     const statusMap = { "草稿": "草稿", "待审核": "待审批", "已激活": "已通过", "已驳回": "已驳回" };
     return {
       id: `product-${product.id}`,
+      transfer: product.transfer,
       source: "product-review",
       applicationType: "新建产品并绑定",
       productId: product.id,
@@ -466,7 +467,7 @@ function fxLoginPage(portal) {
         const product = fxBindingReviewProduct(request);
         const reviewStatus = fxBindingReviewStatus(request.status);
         const actions = fxBindingReviewActions(request, product, reviewStatus);
-        return `<tr><td>${fxEscape(request.product)}</td><td class="mono">${fxEscape(request.batch || "—")}</td><td>${fxEscape(product?.category || "—")}</td><td>${fxEscape(request.customer)}</td><td><button class="text-action mono" data-action="fx-order-detail" data-no="${fxEscape(request.orderNo)}">${fxEscape(request.orderNo)}</button></td><td class="mono code-range-cell">${fxEscape(range || "—")}</td><td>${formatNumber(request.amount)}</td><td>${fxEscape(request.time || "—")}</td><td>${status(reviewStatus)}</td><td>${status(request.currentBindingStatus)}</td><td class="action-column"><div class="table-actions">${actions}</div></td></tr>`;
+        return `<tr><td>${fxEscape(request.product)}</td><td class="mono">${fxEscape(request.batch || "—")}</td><td>${fxEscape(product?.category || "—")}${request.transfer ? '<div class="om-cross-tag">跨品类绑定</div>' : ""}</td><td>${fxEscape(request.customer)}</td><td><button class="text-action mono" data-action="fx-order-detail" data-no="${fxEscape(request.orderNo)}">${fxEscape(request.orderNo)}</button></td><td class="mono code-range-cell">${fxEscape(range || "—")}</td><td>${formatNumber(request.amount)}</td><td>${fxEscape(request.time || "—")}</td><td>${status(reviewStatus)}</td><td>${status(request.currentBindingStatus)}</td><td class="action-column"><div class="table-actions">${actions}</div></td></tr>`;
       }).join("")
       : fxEmpty(11, "未找到绑定申请");
     const advancedOpen = Boolean(state.bindRequestAdvancedOpen);
@@ -492,7 +493,9 @@ function fxLoginPage(portal) {
     const existingHint = category
       ? "选择该客户下同品类的已激活产品，提交后进入绑定审批"
       : "为已有已激活产品追加绑定码量，提交后进入绑定审批。";
-    return `<div class="bind-choice-grid"><button type="button" class="bind-choice-card" data-action="${existingAction}"><span class="bind-choice-icon">${icon("package-check", "✓")}</span><strong>选择已激活产品绑定</strong><span>${fxEscape(existingHint)}</span></button><button type="button" class="bind-choice-card" data-action="${newAction}" data-no="${fxEscape(order.no)}"><span class="bind-choice-icon">${icon("package-plus", "+")}</span><strong>新建产品审核并绑定</strong><span>新建产品资料并选择码量，审核通过后直接激活。</span></button></div>`;
+    const reuse = newAction === "om-bind-new"
+      ? `<button type="button" class="bind-choice-card" data-action="om-reuse"><span class="bind-choice-icon">${icon("copy-plus", "+")}</span><strong>复用历史产品资料</strong><span>复制同品类资料，修改后作为新产品提交审核。</span></button>` : "";
+    return `<div class="bind-choice-grid${reuse ? " with-reuse" : ""}"><button type="button" class="bind-choice-card" data-action="${existingAction}"><span class="bind-choice-icon">${icon("package-check", "✓")}</span><strong>选择已激活产品绑定</strong><span>${fxEscape(existingHint)}</span></button>${reuse}<button type="button" class="bind-choice-card" data-action="${newAction}" data-no="${fxEscape(order.no)}"><span class="bind-choice-icon">${icon("package-plus", "+")}</span><strong>新建产品审核并绑定</strong><span>新建产品资料并选择码量，审核通过后直接激活。</span></button></div>`;
   }
   function fxBindProductPicker(prefix, activated, allowCreate = false, selectedId = null) {
     const selected = activated.find(item => item.id === Number(selectedId));

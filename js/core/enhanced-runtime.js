@@ -1,7 +1,7 @@
 "use strict";
 
 render = function () {
-    if (!fxApplyingStorageUpdate) fxSaveBusiness();
+    if (!fxApplyingStorageUpdate && entryPortal !== "scan") fxSaveBusiness();
     const app = document.getElementById("app"); if (!app) return;
     if (entryPortal === "ops" && state.authenticated) {
       const current = fxOperators.find(item => item.account === state.currentAccount);
@@ -220,20 +220,32 @@ render = function () {
     });
   }
 
+  let fxNewCustomerCredentials = null;
+  function fxGenerateCustomerCredentials() {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const randomText = length => Array.from(crypto.getRandomValues(new Uint8Array(length)), byte => alphabet[byte % alphabet.length]).join("");
+    let account, password;
+    do { account = `c_${randomText(8).toLowerCase()}`; } while (fxAccountExists(account));
+    do { password = randomText(12); } while (!/[A-Z]/.test(password) || !/\d/.test(password));
+    return { account, password };
+  }
   function fxEnhanceAccountForms(root) {
     const password = root.querySelector("#fx-customer-password");
     const name = root.querySelector("#fx-customer-name");
     const account = root.querySelector("#fx-customer-account:not(:disabled)");
     const phone = root.querySelector("#fx-customer-phone");
+    if (password && account) {
+      fxNewCustomerCredentials ??= fxGenerateCustomerCredentials();
+      account.value = fxNewCustomerCredentials.account;
+      password.value = fxNewCustomerCredentials.password;
+    } else {
+      fxNewCustomerCredentials = null;
+    }
     if (name) {
       name.placeholder = "请输入客户名称";
       name.minLength = 2;
       name.maxLength = 20;
-      name.pattern = "[\\u4E00-\\u9FFFA-Za-z0-9]{2,20}";
-      const help = document.createElement("span");
-      help.className = "field-help";
-      help.textContent = "客户名称为2～20位，仅支持中文、字母和数字";
-      name.after(help);
+      name.pattern = fxCustomerNamePattern.source;
     }
     if (account) {
       account.placeholder = "请输入登录账号";
@@ -243,10 +255,14 @@ render = function () {
       phone.placeholder = "请输入手机号"; phone.inputMode = "tel"; phone.maxLength = 13;
       const label = phone.closest(".field")?.querySelector("label"); if (label) label.textContent = "手机号";
     }
-    for (const [input, rule] of [[account, "4～20位字母、数字或下划线，账号不可重复"], [phone, "请输入11位手机号"]]) {
+    for (const [input, kind, rule] of [
+      [name, "name", `客户名称为2～20位，${fxCustomerNameCharacters}`],
+      [account, "account", "4～20位字母、数字或下划线，账号不可重复"],
+      [phone, "phone", "请输入11位手机号"]
+    ]) {
       if (!input) continue;
       input.required = true;
-      input.dataset.customerValidation = input === account ? "account" : "phone";
+      input.dataset.customerValidation = kind;
       input.setAttribute("aria-describedby", `${input.id}-error`);
       input.closest(".field")?.querySelector("label")?.setAttribute("for", input.id);
       const help = document.createElement("span");
@@ -263,15 +279,11 @@ render = function () {
     if (passwordField && !passwordField.querySelector(".field-help")) {
       const help = document.createElement("span"); help.className = "field-help"; help.textContent = "密码长度为8～20位，需包含字母和数字"; passwordField.append(help);
     }
-    if (!root.querySelector("#fx-customer-confirm-password") && passwordField) {
-      const confirmField = document.createElement("div"); confirmField.className = "field full";
-      confirmField.innerHTML = `<label class="required" for="fx-customer-confirm-password">确认密码</label><input id="fx-customer-confirm-password" type="password" minlength="8" maxlength="20" value="${fxEscape(password.value)}" autocomplete="new-password" placeholder="请再次输入密码">`;
-      passwordField.after(confirmField);
-    }
   }
 
   window.addEventListener("storage", event => {
     if (!event.key?.startsWith("copy-20261022:")) return;
+    if (localStorage.getItem(event.key) !== event.newValue) return;
     event = { key: event.key.slice("copy-20261022:".length), newValue: event.newValue };
     const syncedBusinessKeys = new Set([
       fxBusinessStorage.customers,
@@ -303,8 +315,8 @@ render = function () {
         customers.forEach((customer, index) => Object.assign(customer, {
           id: customer.id || index + 1,
           password: customer.password || "Trace@2026",
-          license: customer.license || "已上传",
-          legalId: customer.legalId || "已上传",
+          license: customer.license || "",
+          legalId: customer.legalId || "",
         }));
       } else if (event.key === fxBusinessStorage.orders) {
         orders.splice(0, orders.length, ...syncedItems);
@@ -413,6 +425,14 @@ render = function () {
     if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) return "密码需包含字母和数字";
     return "";
   }
+  const fxCustomerNamePattern = /^[\u4E00-\u9FFFA-Za-z0-9（）]{2,20}$/;
+  const fxCustomerNameCharacters = "支持中文、字母、数字和中文括号（）";
+  function fxCustomerNameError(name, label = "客户名称") {
+    if (!name) return `请输入${label}`;
+    if (name.length < 2) return `${label}长度不能少于2位`;
+    if (name.length > 20) return `${label}长度不能超过20位`;
+    return fxCustomerNamePattern.test(name) ? "" : `${label}仅${fxCustomerNameCharacters}`;
+  }
   function fxOperatorNameError(name) {
     if (!name) return "请输入用户名";
     if (name.length < 2) return "用户名长度不能少于2位";
@@ -452,9 +472,8 @@ render = function () {
     if (force) input.dataset.customerTouched = "true";
     if (!input.value && input.dataset.customerTouched !== "true") return;
     const value = input.value.trim();
-    const error = input.dataset.customerValidation === "account"
-      ? fxOperatorAccountError(value)
-      : fxMobileError(value);
+    const validators = { name: fxCustomerNameError, account: fxOperatorAccountError, phone: fxMobileError };
+    const error = validators[input.dataset.customerValidation](value);
     const hint = document.getElementById(`${input.id}-error`);
     if (!hint) return;
     hint.textContent = error || hint.dataset.customerRule;
@@ -681,7 +700,7 @@ render = function () {
     if (omIsOrder(order)) {
       const request = options.requestSource === "binding" ? bindRequests.find(item => fxSameId(item.id, options.requestId)) : null;
       const line = omLine(order, request?.orderLineId) || omRangeLine(order, options.range) || omLine(order, product.orderLineId);
-      if (!line || !omProductMatches(product, line)) return showToast("产品大类与订单明细不一致");
+      if (!line || !omProductMatches(product, omTarget(line, (request || product).transfer || null))) return showToast("产品大类与绑定申请不一致");
       state.editorOrderLineId = line.id;
     }
     if (readonly) {
@@ -774,7 +793,7 @@ render = function () {
       const error = fxTextLimitError(value, fxProductTextLimits[field.key], field.label);
       if (error) return error;
       if (field.key === "companyName" && value) {
-        const companyError = fxOperatorNameError(value).replace(/用户名/g, "公司名称");
+        const companyError = fxCustomerNameError(value, "公司名称");
         if (companyError) return companyError;
       }
       if (field.mediaKey && draft.fieldMedia?.[field.mediaKey]?.length > fxStandardMediaLimit(field.mediaKey))
@@ -842,7 +861,7 @@ render = function () {
       if (!order) { showToast("关联订单不存在，请返回订单台账重新发起申请"); return false; }
       if (!state.editorRequestedSourceRange) { state.productStep = fxEditorSteps().length - 1; render(); showToast("请选择可用码段区间"); return false; }
       if (!Number.isSafeInteger(Number(state.editorRequestedAmount)) || Number(state.editorRequestedAmount) < 1) { state.productStep = fxEditorSteps().length - 1; render(); showToast("请输入有效的申请绑定数量"); return false; }
-      if (!fxRequestedRangeIsAvailable(order, state.editorRequestedSourceRange, state.editorRequestedRange, state.editorRequestedAmount, product?.id)) { state.productStep = fxEditorSteps().length - 1; fxInitializeEditorBinding(product); render(); showToast("所选码段已发生变化，请重新选择"); return false; }
+      if (!fxRequestedRangeIsAvailable(order, state.editorRequestedSourceRange, state.editorRequestedRange, state.editorRequestedAmount, product?.id, null, omEditorTransfer())) { state.productStep = fxEditorSteps().length - 1; fxInitializeEditorBinding(product); render(); showToast("所选码段已发生变化，请重新选择"); return false; }
     }
     if (!product) { product = { id: Math.max(0, ...products.map(item => item.id)) + 1, customerId: fxCurrentCustomer().id, name: draft.productName, company: fxCurrentCustomer().name, category: draft.category, batch: draft.batch, status: "草稿", submitted: "", amount: 0, details: fxClone(draft), preferredOrderNo: state.editorTargetOrderNo || null }; products.unshift(product); state.editorProductId = product.id; }
     const bindingContext = state.editorOwner === "ops"
@@ -867,6 +886,7 @@ render = function () {
       category: draft.category,
       batch: draft.batch,
       details: fxClone(draft),
+      detailsUpdatedAt: omNow(),
       ...bindingContext,
     });
     if (submit) { product.status = "待审核"; product.submitted = fxNow(); product.rejectionReason = ""; product.operator = ""; }
@@ -885,7 +905,7 @@ render = function () {
     if (!fxCheckProductFields(draft, submit)) return false;
     if (!submit && (!draft.productName.trim() || !draft.batch.trim())) return showToast("请先填写产品名称和产品批次"), false;
     const amount = Number(state.editorRequestedAmount || 0);
-    if (submit && (!state.editorRequestedSourceRange || !Number.isSafeInteger(amount) || amount < 1 || !fxRequestedRangeIsAvailable(order, state.editorRequestedSourceRange, state.editorRequestedRange, amount, product.id, request.id))) {
+    if (submit && (!state.editorRequestedSourceRange || !Number.isSafeInteger(amount) || amount < 1 || !fxRequestedRangeIsAvailable(order, state.editorRequestedSourceRange, state.editorRequestedRange, amount, product.id, request.id, request.transfer))) {
       state.productStep = fxEditorSteps().length - 1;
       render();
       showToast("请填写有效的绑定数量和码段");
@@ -919,7 +939,7 @@ render = function () {
     "fx-new-operator", "fx-edit-operator", "fx-confirm-operator", "fx-reset-operator-password", "fx-toggle-operator",
     "fx-new-customer", "fx-view-customer-detail", "fx-view-customer-document", "fx-back-customers", "fx-back-reviews", "fx-cancel-ops-edit",
     "fx-edit-customer", "fx-customer-view-orders", "fx-focus-order", "fx-view-customer-products", "fx-find-customer-account",
-    "fx-confirm-customer", "fx-reset-customer-password", "fx-toggle-customer", "fx-export-customers",
+    "fx-confirm-customer", "fx-toggle-customer", "fx-export-customers",
     "fx-new-qr", "fx-finish-order", "fx-view-generated-order", "fx-create-order", "fx-open-code-batch-download", "fx-download-qr-partial", "fx-download-qr-full", "fx-confirm-qr-download", "fx-download-qr", "fx-export-orders",
     "fx-open-code-allocation", "fx-choose-allocation-batch", "fx-cancel-allocation-target", "fx-open-code-batch-detail", "fx-confirm-code-allocation",
     "fx-open-allocation-recall", "fx-confirm-allocation-recall",
@@ -1117,9 +1137,23 @@ render = function () {
     if (action === "fx-focus-order") { if (state.portal !== "ops") return showToast("当前账号无权执行此操作"); const order = orders.find(item => item.no === target.dataset.no && item.allocationStatus !== "已撤销"); if (!order) return showToast("订单不存在"); state.selectedOrderNo = order.no; state.modal = null; state.opsPage = "order-detail"; return render(); }
     if (action === "fx-view-customer-products") { const item = customers.find(row => row.name === target.dataset.customer); if (!item) return showToast("客户账号不存在"); state.modal = null; state.bindRequestCustomerFilter = item.name; state.bindRequestOrderFilter = ""; state.bindRequestProductFilter = ""; state.bindRequestBatchFilter = ""; state.bindRequestStatus = "全部状态"; state.opsPage = "bind-requests"; render(); return showToast(`正在查看 ${item.name} 的绑定申请`); }
     if (action === "fx-find-customer-account") { const item = customers.find(row => row.name === target.dataset.customer); if (!item) return showToast("客户账号不存在"); state.customerNameFilter = item.name; state.customerAccountFilter = ""; state.customerPhoneFilter = ""; state.opsPage = "customers"; render(); return; }
-    if (["fx-confirm-customer", "fx-reset-customer-password", "fx-toggle-customer"].includes(action) && !fxEnabledOperatorSession()) return showToast("当前账号无权执行此操作");
-    if (action === "fx-reset-customer-password") { const item = customers.find(row => row.id === Number(target.dataset.id)); state.modalData = { kind: "reset-customer", id: item.id, title: "重置客户账号密码", subject: `${item.name}（${item.account}）`, operation: "重置为初始密码 Trace@2026", danger: true }; state.modal = "fx-confirm"; return render(); }
-    if (action === "fx-toggle-customer") { const item = customers.find(row => row.id === Number(target.dataset.id)); state.modalData = { kind: "toggle-customer", id: item.id, title: `${item.status === "启用" ? "禁用" : "启用"}客户账号`, subject: item.name, operation: item.status === "启用" ? "禁用后客户无法登录" : "恢复客户后台登录权限", danger: item.status === "启用" }; state.modal = "fx-confirm"; return render(); }
+    if (["fx-confirm-customer", "fx-toggle-customer"].includes(action) && !fxEnabledOperatorSession()) return showToast("当前账号无权执行此操作");
+    if (action === "fx-toggle-customer") {
+      fxReloadBusinessLists();
+      const item = customers.find(row => row.id === Number(target.dataset.id));
+      if (!item) return showToast("客户账号不存在");
+      const disabling = item.status === "启用";
+      const productCount = products.filter(row => row.status === "已激活" && fxRecordBelongsToCustomer(row, item)).length;
+      const boundCount = fxCustomerCodeSummary(item).active;
+      const nextStatus = disabling ? "禁用" : "启用";
+      state.modalData = {
+        kind: "toggle-customer", id: item.id, nextStatus, title: `${nextStatus}客户账号`, subject: item.name,
+        operation: disabling ? `客户将无法登录。${productCount} 个已激活产品的公开展示将暂停，涉及 ${formatNumber(boundCount)} 个已绑定码。` : "恢复客户登录。仍有效的绑定将自动恢复扫码展示，无需重新审核。",
+        danger: disabling
+      };
+      state.modal = "fx-confirm";
+      return fxRenderFromStorage();
+    }
     if (action === "fx-open-operator-calendar") {
       state.operatorDateDraftFrom = state.operatorDateFrom; state.operatorDateDraftTo = state.operatorDateTo;
       fxSetCalendarMonthsFromRange("operator", state.operatorDateFrom, state.operatorDateTo);
@@ -1242,7 +1276,7 @@ render = function () {
     }
     if (action === "fx-confirm-generic") {
       const data = state.modalData || {};
-      const allowedKinds = new Set(["withdraw-review-edit", "withdraw-bind-request", "reset-operator", "toggle-operator", "update-operator", "reset-customer", "toggle-customer", "delete-messages"]);
+      const allowedKinds = new Set(["withdraw-review-edit", "withdraw-bind-request", "reset-operator", "toggle-operator", "update-operator", "toggle-customer", "delete-messages"]);
       if (state.modal !== "fx-confirm" || !allowedKinds.has(data.kind)) return showToast("确认操作已失效，请重新发起");
       if (data.kind === "withdraw-review-edit") {
         if (!fxEnabledCustomerSession()) return showToast("当前账号无权执行此操作");
@@ -1294,17 +1328,21 @@ render = function () {
         }
         item.status = data.nextStatus;
       }
-      if (data.kind === "reset-customer") {
-        if (!fxEnabledOperatorSession()) return showToast("当前账号无权执行此操作");
-        const item = customers.find(candidate => candidate.id === data.id);
-        if (!item) return showToast("客户账号不存在");
-        item.password = "Trace@2026";
-      }
       if (data.kind === "toggle-customer") {
         if (!fxEnabledOperatorSession()) return showToast("当前账号无权执行此操作");
+        fxReloadBusinessLists();
         const item = customers.find(row => row.id === data.id);
         if (!item) return showToast("客户账号不存在");
-        item.status = item.status === "启用" ? "禁用" : "启用";
+        if (item.status !== data.nextStatus) {
+          item.changeHistory ||= [];
+          item.changeHistory.push({ time: fxNow(), operator: fxCurrentOperator()?.name || state.currentAccount, field: "账号状态", before: item.status, after: data.nextStatus });
+          item.status = data.nextStatus;
+          fxStore.set(fxBusinessStorage.customers, customers);
+        }
+        state.modal = null;
+        state.modalData = null;
+        fxRenderFromStorage();
+        return showToast("操作已完成");
       }
       if (data.kind === "delete-messages") {
         if (entryPortal !== "ops" || !fxEnabledOperatorSession()) return showToast("当前账号无权执行此操作");
@@ -1658,6 +1696,7 @@ render = function () {
       if (!range || !fxBindingRequestRangeIsAvailable(order, { ...request, range })) return showToast("申请码段已发生变化，请重新提交申请");
       order.active = Number(order.active || 0) + amount;
       const activation = { productId: product.id, customerId: requestCustomer.id, batch: product.batch, amount, range, time: fxNow(), product: product.name, operator: fxCurrentOperator().name, status: "有效", bindRequestNo: request.no };
+      activation.transfer = request.transfer;
       fxEnsureActivationId(order, activation, request.no || "binding-request");
       order.activations.unshift(activation);
       product.amount = Number(product.amount || 0) + amount;
@@ -1708,6 +1747,7 @@ render = function () {
       const amount = Number(fxRead("fx-ops-bind-amount"));
       const orderCustomer = fxCustomerForRecord(order);
       if (!order || !orderCustomer || !product || !fxRecordBelongsToCustomer(product, orderCustomer) || product.status !== "已激活") return showToast("请选择该客户的已激活产品");
+      if (orderCustomer.status === "禁用") return showToast("客户已禁用，暂不能绑定产品");
       if (!Number.isSafeInteger(amount) || amount < 1 || amount > fxOrderAvailableAmount(order)) return showToast("绑定数量必须在订单可用码量内");
       const range = fxActivationRange(order, amount);
       if (!range) return showToast("当前订单没有足够的连续可用码段");
@@ -1762,14 +1802,15 @@ render = function () {
       if (!order || !productCustomer || !fxRecordBelongsToCustomer(order, productCustomer)) return showToast("只能选择该客户名下的有效订单");
       if (!Number.isSafeInteger(amount) || amount < 1 || amount > fxOrderAvailableAmount(order, product.id)) return showToast("激活数量必须在该客户订单的可用余额内");
       const range = fxReviewActivationRange(order, amount, product);
-      const sourceRange = fxOrderFreeRanges(order, product.id).find(source => {
+      const sourceRange = fxOrderFreeRanges(order, product.id, null, !!product.transfer).find(source => {
         const [rangeStart, rangeEnd] = String(range || "").split("–");
         return rangeStart && rangeEnd && fxCodeInRange(rangeStart, source.range) && fxCodeInRange(rangeEnd, source.range);
       });
-      if (!range || !sourceRange || !fxRequestedRangeIsAvailable(order, sourceRange.range, range, amount, product.id)) return showToast("所选订单的空闲码段已发生变化，请重新选择");
+      if (!range || !sourceRange || !fxRequestedRangeIsAvailable(order, product.transfer ? range : sourceRange.range, range, amount, product.id, null, product.transfer)) return showToast("所选订单的空闲码段已发生变化，请重新选择");
       const activatedAt = fxNow();
       order.active = Number(order.active || 0) + amount;
       const activation = { productId: product.id, customerId: productCustomer.id, batch: product.batch, amount, range, time: activatedAt, product: product.name, operator: fxCurrentOperator().name, status: "有效" };
+      activation.transfer = product.transfer;
       fxEnsureActivationId(order, activation, product.requestedOrderNo || "combined-review");
       order.activations.unshift(activation);
       productCustomer.active = Number(productCustomer.active || 0) + amount;
@@ -1804,6 +1845,7 @@ render = function () {
     }
     if (action === "fx-confirm-withdraw-decision") {
       if (!fxEnabledOperatorSession()) return showToast("当前账号无权处理撤回申请");
+      fxReloadBusinessLists();
       const item = withdrawals.find(row => String(row.id) === String(state.modalData?.withdrawalId));
       const reject = state.modalData?.decision === "reject";
       if (!item || item.status !== "待审批") return showToast("撤回申请不存在或已处理");
@@ -2019,7 +2061,7 @@ render = function () {
       : orderCustomer ? products.filter(item => fxRecordBelongsToCustomer(item, orderCustomer) && item.status === "已激活") : [];
     if (prefix === "om-bind-product") {
       const line = omLine(order, state.omLineId);
-      activated = activated.filter(item => omProductMatches(item, line));
+      activated = activated.filter(item => omProductMatches(item, omTarget(line)));
     }
     const value = document.getElementById(prefix);
     const batch = document.getElementById(`${prefix}-batch`);
@@ -2083,6 +2125,10 @@ render = function () {
   });
   document.addEventListener("input", event => {
     const target = event.target;
+    if (fxNewCustomerCredentials) {
+      if (target.id === "fx-customer-account") fxNewCustomerCredentials.account = target.value;
+      if (target.id === "fx-customer-password") fxNewCustomerCredentials.password = target.value;
+    }
     if (target.matches("[data-customer-validation]")) {
       if (!event.isComposing) fxSyncCustomerValidation(target, true);
       return;

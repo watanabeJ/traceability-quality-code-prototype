@@ -1,5 +1,13 @@
 "use strict";
 
+function refreshPagination(target) {
+  const list = target.closest("[data-reuse-history]");
+  if (!list) return render();
+  applyRenderedPagination(list);
+  list.querySelector(".table-scroll").scrollTop = 0;
+  if (window.lucide) window.lucide.createIcons({ attrs: { "aria-hidden": "true" } });
+}
+
 function render() {
   const app = document.getElementById("app");
   if (!app) return;
@@ -323,7 +331,7 @@ document.addEventListener("click", (event) => {
     const key = target.dataset.paginationKey;
     if (!key || !state.pagination[key]) return;
     state.pagination[key].page = Number(target.dataset.page || 1);
-    return render();
+    return refreshPagination(target);
   }
   if (action === "toggle-password") {
     const input = document.getElementById(target.dataset.target);
@@ -404,13 +412,13 @@ document.addEventListener("change", (event) => {
   if (event.target.dataset.paginationSize) {
     const key = event.target.dataset.paginationSize;
     state.pagination[key] = { page: 1, pageSize: Number(event.target.value || 20) };
-    return render();
+    return refreshPagination(event.target);
   }
   if (event.target.dataset.paginationPageInput) {
     const key = event.target.dataset.paginationPageInput;
     if (!state.pagination[key]) return;
     state.pagination[key].page = Math.max(1, Number(event.target.value || 1));
-    return render();
+    return refreshPagination(event.target);
   }
   if (event.target.id === "review-status") { state.reviewStatus = event.target.value; render(); }
 });
@@ -421,7 +429,7 @@ document.addEventListener("keydown", (event) => {
     const key = event.target.dataset.paginationPageInput;
     if (!state.pagination[key]) return;
     state.pagination[key].page = Math.max(1, Number(event.target.value || 1));
-    return render();
+    return refreshPagination(event.target);
   }
   if (event.key === "Escape" && (state.modal || state.drawerProductId)) {
     state.modal = null;

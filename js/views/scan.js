@@ -2,7 +2,7 @@
 
 const fxScanParams = new URLSearchParams(location.search);
   const fxBodyScanStatus = document.body.dataset.scanStatus;
-  const fxScanIsPreview = fxScanParams.get("preview") === "1" || fxBodyScanStatus === "preview";
+  const fxScanIsPreview = !fxScanParams.get("serial") && (fxScanParams.get("preview") === "1" || fxBodyScanStatus === "preview");
   const fxScanDemoCodes = { active: "3000010187264513", inactive: "3000010163948271", reset: "3000010148517392" };
   const fxScanLegacyCodes = { QR30000001: "active", QR10000001: "inactive", QR20012001: "reset" };
   const fxScanInputSerial = String(fxScanParams.get("serial") || "").trim().toUpperCase();
@@ -26,8 +26,7 @@ const fxScanParams = new URLSearchParams(location.search);
     : fxDedicatedState || (!fxRequestedSerial && fxBodyScanStatus === "active" ? "active" : null);
   const fxInternalSerial = window.TRACE_RANDOM_SCAN?.sequence || fxRequestedSerial;
   const fxMatchedOrder = window.TRACE_RANDOM_SCAN ? orders.find(order => order.no === window.TRACE_RANDOM_SCAN.orderNo) : fxRequestedSerial ? orders.find(order => !order.lines && fxCodeInRange(fxRequestedSerial, order.range)) : null;
-  const fxMatchedActivation = fxMatchedOrder?.activations?.find(row => row.status !== "已重置" && row.range && fxCodeInRange(fxInternalSerial, row.range));
-  const fxResetWithdrawal = fxInternalSerial ? withdrawals.filter(item => item.status === "已通过" && (!window.TRACE_RANDOM_SCAN || (item.resetSegments || item.segments || []).some(segment => segment.orderNo === fxMatchedOrder?.no && fxCodeInRange(fxInternalSerial, segment.range))) && (item.resetRanges || []).some(range => fxCodeInRange(fxInternalSerial, range))).sort((a, b) => String(b.decidedAt || b.time || "").localeCompare(String(a.decidedAt || a.time || "")))[0] : null;
+  const fxScanBinding = fxCodeBindingAt(fxMatchedOrder, fxInternalSerial);
   function fxScanActivationProduct(activation, order) {
     if (!activation) return null;
     const orderCustomer = order ? fxCustomerForRecord(order) : null;
@@ -39,8 +38,7 @@ const fxScanParams = new URLSearchParams(location.search);
       customer: orderCustomer?.name || order?.customer,
     });
   }
-  const fxActivatedProduct = fxScanActivationProduct(fxMatchedActivation, fxMatchedOrder);
-  const fxActivationIsNewer = Boolean(fxActivatedProduct && (!fxResetWithdrawal || String(fxMatchedActivation.time || "") > String(fxResetWithdrawal.decidedAt || fxResetWithdrawal.time || "")));
+  const fxActivatedProduct = fxScanActivationProduct(fxScanBinding.activation, fxMatchedOrder);
   const fxResolvedScanStatus = fxScanIsPreview
     ? "active"
     : fxScanDemoCodes[fxScanDemoStatus]
@@ -49,28 +47,18 @@ const fxScanParams = new URLSearchParams(location.search);
       ? "invalid"
       : fxForcedStatus === "reset" || fxForcedStatus === "inactive"
       ? fxForcedStatus
-      : fxResetWithdrawal && !fxActivationIsNewer
+      : fxScanBinding.reset
         ? "reset"
         : fxForcedStatus === "active"
-          ? fxRequestedSerial && !fxActivationIsNewer ? "inactive" : "active"
-          : fxActivationIsNewer
+          ? fxRequestedSerial && !fxActivatedProduct ? "inactive" : "active"
+          : fxActivatedProduct
             ? "active"
             : fxRequestedSerial
               ? "inactive"
               : "active";
-  const fxResetProduct = fxResetWithdrawal
-    ? fxProductForRecord({
-        productId: fxResetWithdrawal.productId,
-        product: fxResetWithdrawal.product,
-        batch: fxResetWithdrawal.batch,
-        customerId: fxResetWithdrawal.customerId,
-        customer: fxResetWithdrawal.customer,
-      })
-    : null;
   const fxScanProduct = fxScanIsPreview && fxPreviewPayload?.details
     ? { id: "preview", name: fxPreviewPayload.details.productName || "未命名产品", company: fxPreviewPayload.company || fxPreviewPayload.details.companyName || "", batch: fxPreviewPayload.details.batch || "PREVIEW", status: "预览", amount: 0, details: fxNormalizeDetails(fxPreviewPayload.details) }
     : fxActivatedProduct
-      || fxResetProduct
       || (fxScanDemoCodes[fxScanDemoStatus] ? {
         id: "scan-demo", name: "云岭高山有机绿茶", company: "云岭生态农业有限公司",
         batch: "YL20260726", details: fxCompleteDemoDetails()
@@ -80,12 +68,26 @@ const fxScanParams = new URLSearchParams(location.search);
       || (!fxIsRandomCode ? products[0] : null);
   const fxScanDetails = fxNormalizeDetails(fxScanProduct?.details || fxDefaultDetails({ name: "", company: "", category: "", batch: "" }));
   if (!fxScanDetails.productName && fxScanProduct?.name) fxScanDetails.productName = fxScanProduct.name;
+  function fxPublicScanPaused() {
+    if (fxScanIsPreview || fxResolvedScanStatus !== "active") return false;
+    return fxCustomerForRecord(fxMatchedOrder || fxScanProduct)?.status === "禁用";
+  }
+  const fxScanSyncRefresh = entryPortal === "scan" && history.state?.scanSyncRefresh === location.href;
+  if (fxScanSyncRefresh) {
+    const restoredState = { ...history.state };
+    delete restoredState.scanSyncRefresh;
+    history.replaceState(restoredState, "");
+  }
   if (entryPortal === "scan") {
+    window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
     const fxScanRefreshKeys = new Set([fxBusinessStorage.orders, fxBusinessStorage.products, fxBusinessStorage.withdrawals]);
     window.addEventListener("storage", event => {
       if (!event.key?.startsWith("copy-20261022:")) return;
       event = { key: event.key.slice("copy-20261022:".length), newValue: event.newValue };
-      if (event.newValue && fxScanRefreshKeys.has(event.key)) window.location.reload();
+      if (event.newValue && fxScanRefreshKeys.has(event.key)) {
+        history.replaceState({ ...history.state, scanSyncRefresh: location.href }, "");
+        window.location.reload();
+      }
     });
   }
   const fxScanRecordKey = "trace-scan-records-v2";
@@ -94,7 +96,7 @@ const fxScanParams = new URLSearchParams(location.search);
     ? fxScanRecords[fxRequestedSerial]
     : { count: 0, times: [] };
   if (entryPortal === "scan") {
-    if (!fxScanIsPreview && !fxScanDemoStatus && fxResolvedScanStatus === "active" && fxRequestedSerial) {
+    if (!fxScanSyncRefresh && !fxScanIsPreview && !fxScanDemoStatus && fxResolvedScanStatus === "active" && !fxPublicScanPaused() && fxRequestedSerial) {
       const time = fxNow();
       const previousTimes = Array.isArray(fxCurrentScanRecord.times) ? fxCurrentScanRecord.times : [];
       const previousRecords = Array.isArray(fxCurrentScanRecord.records) ? fxCurrentScanRecord.records : previousTimes.map(time => ({ time }));
@@ -213,6 +215,10 @@ const fxScanParams = new URLSearchParams(location.search);
     return `<nav class="scan-prototype-nav" aria-label="扫码页面原型切换"><span>页面原型</span><div class="scan-prototype-links">${entries.map(([key, label, href]) => `<a href="${href}" ${current === key ? `class="active" aria-current="page"` : ""}>${label}</a>`).join("")}</div></nav>`;
   }
   renderScan = function () {
+    if (fxPublicScanPaused()) {
+      state.modal = null;
+      return `<main class="scan-stage"><div class="scan-shell"><div class="mobile-topbar"><span></span><h1>溯源质控码</h1><span></span></div><div class="scan-state"><div class="scan-state-card"><div class="scan-state-icon">${icon("pause", "Ⅱ", "icon-lg")}</div><h2>该产品的溯源信息已暂停展示</h2></div></div></div></main>`;
+    }
     const body = fxResolvedScanStatus === "active" ? scanActive() : scanStateMarkup(fxResolvedScanStatus);
     return `<main class="scan-stage">${fxScanPrototypeNav()}${body}</main>${portalSwitcher()}${modalMarkup()}`;
   };

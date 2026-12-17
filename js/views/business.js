@@ -250,7 +250,7 @@ function customerOrders() {
     const actions = state.editorReadonly
       ? `${backAction}<span class="save-state">提交后只读</span><button class="button" data-action="fx-preview-current">${icon("qr-code", "▦")}预览码</button>`
       : `${backAction}<span class="save-state">本地草稿</span><button class="button" data-action="fx-save-draft">保存草稿</button><button class="button" data-action="fx-preview-current">${icon("qr-code", "▦")}预览码</button>${state.editorOwner === "customer" ? `<button class="button primary" data-action="fx-open-submit">提交绑定申请</button>` : `<button class="button primary" data-action="fx-save-ops-product">保存修改</button>`}`;
-    return `<div class="page">${pageHeader(title, "已填写字段会展示在扫码端；空字段自动隐藏。", actions)}${fxEditorWorkspace()}</div>`;
+    return `<div class="page">${pageHeader(title, "已填写字段会展示在扫码端；空字段自动隐藏。", actions)}${omTransferSummary(omEditorTransfer())}${fxEditorWorkspace()}</div>`;
   };
 
   customerWithdrawals = function () {
@@ -315,6 +315,13 @@ function customerOrders() {
     return shell("customer", pages[state.customerPage] ? pages[state.customerPage]() : customerOverview());
   };
 
+  function fxApproveBindingButton(record, action, id) {
+    const order = orders.find(item => item.no === (record?.orderNo || record?.requestedOrderNo));
+    if (fxCustomerForRecord(order || record)?.status === "禁用") {
+      return fxDisabledButton("通过并激活", "客户已禁用，启用后可继续审核", "primary");
+    }
+    return `<button class="button primary" data-action="${action}" data-id="${fxEscape(id)}">通过并激活</button>`;
+  }
   function fxReviewDetailPage() {
     const product = products.find(item => item.id === state.drawerProductId);
     if (!product) return `<div class="page">${pageHeader("绑定审核详情", "", `<button class="button" data-action="fx-back-reviews">${icon("arrow-left", "←")}返回绑定审核</button>`)}<div class="empty"><div><div class="empty-icon">${icon("package-x", "×")}</div><h3>申请记录不存在</h3></div></div></div>`;
@@ -338,14 +345,16 @@ function customerOrders() {
       : "";
     const decisionActions = reviewStatus === "待审核"
       ? bindingRequest
-        ? `<button class="button danger" data-action="fx-reject-bind-request" data-id="${bindingRequest.id}">驳回</button><button class="button primary" data-action="fx-approve-bind-request" data-id="${bindingRequest.id}">通过并激活</button>`
-        : `<button class="button danger" data-action="fx-open-reject" data-id="${product.id}">驳回</button><button class="button primary" data-action="fx-open-activation" data-id="${product.id}">通过并激活</button>`
+        ? `<button class="button danger" data-action="fx-reject-bind-request" data-id="${bindingRequest.id}">驳回</button>${fxApproveBindingButton(bindingRequest, "fx-approve-bind-request", bindingRequest.id)}`
+        : `<button class="button danger" data-action="fx-open-reject" data-id="${product.id}">驳回</button>${fxApproveBindingButton(product, "fx-open-activation", product.id)}`
       : "";
     const actions = editing
       ? `<button class="button" data-action="fx-cancel-ops-edit">${icon("arrow-left", "←")}取消编辑</button><button class="button" data-action="fx-preview-current">${icon("qr-code", "▦")}预览码</button><button class="button primary" data-action="fx-save-ops-product">保存修改</button>`
       : `<button class="button" data-action="fx-back-reviews">${icon("arrow-left", "←")}返回绑定审核</button><button class="button" data-action="fx-preview-current">${icon("qr-code", "▦")}预览码</button>${editAction}${decisionActions}`;
     const rejectionReason = bindingRequest?.rejectReason || product.rejectionReason;
-    const body = `${fxEditorWorkspace()}${rejectionReason ? `<section class="detail-section danger-panel"><h3>驳回原因</h3><p>${fxEscape(rejectionReason)}</p></section>` : ""}`;
+    const transferInfo = bindingRequest ? omTransferSummary(bindingRequest.transfer, bindingRequest.range, bindingRequest.amount)
+      : omTransferSummary(product.transfer, product.requestedRange, product.requestedAmount);
+    const body = `${transferInfo}${fxEditorWorkspace()}${rejectionReason ? `<section class="detail-section danger-panel"><h3>驳回原因</h3><p>${fxEscape(rejectionReason)}</p></section>` : ""}`;
     return `<div class="page review-detail-page">${pageHeader("绑定审核详情", "同时核对产品资料、关联订单、申请数量与绑定码段", actions)}<div class="review-detail-content">${body}</div></div>`;
   }
 
@@ -433,6 +442,7 @@ function customerOrders() {
         : "";
       return {
         type: request.applicationType,
+        transfer: request.transfer,
         product: activation?.product || request.product,
         category: recordProduct?.category || "—",
         batch: activation?.batch || request.batch,
@@ -461,6 +471,7 @@ function customerOrders() {
         : "";
       return {
         type: "直接绑定",
+        transfer: item.transfer,
         product: item.product || "—",
         category: product?.category || "—",
         batch: product?.batch || item.batch || "—",
@@ -486,7 +497,7 @@ function customerOrders() {
     const bindingColumnCount = 11;
     const bindingRows = bindingRecords.length ? bindingRecords.map(record => {
       const customerActions = state.portal === "customer" ? fxCustomerBindingRecordActions(order, record) : "";
-      const cells = `<td>${fxEscape(record.product)}</td><td>${fxEscape(record.category || "—")}</td><td class="mono">${fxEscape(record.batch || "—")}</td><td class="mono code-range-cell">${fxEscape(record.range || "—")}</td><td>${formatNumber(record.amount)}</td><td>${fxEscape(record.requestedAt || "—")}</td><td>${status(record.status)}</td><td>${fxEscape(record.rejectReason || "—")}</td><td>${fxEscape(record.processedAt || "—")}</td><td>${fxEscape(record.operator || "—")}</td>`;
+      const cells = `<td>${fxEscape(record.product)}</td><td>${fxEscape(record.category || "—")}${record.transfer ? '<div class="om-cross-tag">跨品类绑定</div>' : ""}</td><td class="mono">${fxEscape(record.batch || "—")}</td><td class="mono code-range-cell">${fxEscape(record.range || "—")}</td><td>${formatNumber(record.amount)}</td><td>${fxEscape(record.requestedAt || "—")}</td><td>${status(record.status)}</td><td>${fxEscape(record.rejectReason || "—")}</td><td>${fxEscape(record.processedAt || "—")}</td><td>${fxEscape(record.operator || "—")}</td>`;
       if (state.portal === "ops") {
         const reviewContext = record.productId
           ? ` class="clickable-table-row" data-action="fx-open-binding-review-product" data-source="${fxEscape(record.requestSource || "activation")}" data-request-id="${fxEscape(record.requestId || "")}" data-product-id="${fxEscape(record.productId || "")}" data-product-name="${fxEscape(record.product || "")}" data-product-batch="${fxEscape(record.batch || "")}" data-customer-id="${fxEscape(orderCustomer?.id || "")}" tabindex="0" role="link" aria-label="查看${fxEscape(record.product || "产品")}绑定审核记录"`
@@ -524,7 +535,7 @@ function customerOrders() {
     const fileName = storedFile && (typeof storedFile === "string" ? storedFile.trim() : storedFile.name) ? fxFileName(storedFile) : "";
     const helpId = `${id}-help`;
     const content = `<div class="attachment-existing ${fileName ? "" : "is-empty"}"><span class="attachment-existing-name">${icon(fileName ? "file-check-2" : "file-plus-2", fileName ? "✓" : "+")}${fxEscape(fileName || "尚未选择")}</span><button type="button" class="button small" data-action="fx-replace-customer-file" data-target="${id}">${fileName ? "更换" : "选择文件"}</button></div><input id="${id}" class="file-input-hidden" type="file" accept="image/*,.pdf" aria-describedby="${helpId}">`;
-    return `<div class="field"><label class="required">${label}</label>${content}<span id="${helpId}" class="field-help">支持图片或 PDF，单个文件不超过 10 MB</span></div>`;
+    return `<div class="field"><label for="${id}">${label}</label>${content}<span id="${helpId}" class="field-help">选填，支持图片或 PDF，单个文件不超过 10 MB</span></div>`;
   }
   function fxModalShell(title, subtitle, body, foot, wide = false) { return `<div class="modal-backdrop"><section class="modal ${wide ? "modal-wide" : ""}" role="dialog" aria-modal="true" aria-label="${fxEscape(title)}"><div class="modal-head"><div><h2>${fxEscape(title)}</h2>${subtitle ? `<p>${fxEscape(subtitle)}</p>` : ""}</div><button class="icon-button" data-action="close-modal">${icon("x", "×")}</button></div><div class="modal-body">${body}</div><div class="modal-foot">${foot}</div></section></div>`; }
   modalMarkup = function () {
@@ -591,7 +602,7 @@ function customerOrders() {
       const requestedRange = request.range || (order ? fxActivationRange(order, request.amount, null, request.id) : "");
       const result = request.status === "已驳回" ? request.rejectReason : request.decisionNote;
       const actions = state.portal === "ops" && request.status === "待审批"
-        ? `<button class="button" data-action="close-modal">取消</button><button class="button danger" data-action="fx-reject-bind-request" data-id="${request.id}">驳回</button><button class="button primary" data-action="fx-approve-bind-request" data-id="${request.id}">通过并激活</button>`
+        ? `<button class="button" data-action="close-modal">取消</button><button class="button danger" data-action="fx-reject-bind-request" data-id="${request.id}">驳回</button>${fxApproveBindingButton(request, "fx-approve-bind-request", request.id)}`
         : `<button class="button primary" data-action="close-modal">关闭</button>`;
       return fxModalShell("绑定审核详情", "已有产品追加绑定", `<div class="confirm-list"><div class="confirm-row"><span>申请时间</span><strong>${fxEscape(request.time || "—")}</strong></div><div class="confirm-row"><span>申请状态</span><strong>${status(request.status)}</strong></div><div class="confirm-row"><span>客户名称</span><strong>${fxEscape(request.customer)}</strong></div><div class="confirm-row"><span>订单号</span><strong class="mono">${fxEscape(request.orderNo)}</strong></div><div class="confirm-row"><span>产品名称</span><strong>${fxEscape(request.product)}</strong></div><div class="confirm-row"><span>产品批次</span><strong class="mono">${fxEscape(request.batch || "—")}</strong></div><div class="confirm-row"><span>申请码段</span><strong class="mono">${fxEscape(requestedRange || "—")}</strong></div><div class="confirm-row"><span>申请数量</span><strong>${formatNumber(request.amount)}</strong></div><div class="confirm-row"><span>处理时间</span><strong>${fxEscape(request.decidedAt || "—")}</strong></div><div class="confirm-row"><span>处理说明</span><strong>${fxEscape(result || "等待运营端审批")}</strong></div></div>`, actions);
     }
@@ -653,7 +664,30 @@ function customerOrders() {
       const foot = "";
       return fxModalShell("客户详情", `${item.name} · ${item.account}`, body, foot, true);
     }
-    if (state.modal === "fx-customer") { const item = customers.find(row => row.id === state.selectedCustomerId); const resetPasswordAction = item ? `<div class="field full"><label>登录密码</label><div class="field-action-row"><button class="button danger" data-action="fx-reset-customer-password" data-id="${item.id}">重置密码</button></div></div>` : ""; return fxModalShell(item ? "编辑客户账号" : "新建客户账号", "", `<div class="form-grid"><div class="field full"><label class="required">客户名称</label><input id="fx-customer-name" value="${fxEscape(item?.name || "")}"></div><div class="field"><label class="required">登录账号</label>${item ? `<input id="fx-customer-account" class="immutable-input" value="${fxEscape(item.account)}" disabled aria-readonly="true" title="登录账号创建后不可修改">` : `<input id="fx-customer-account" value="">`}</div><div class="field"><label class="required">联系电话</label><input id="fx-customer-phone" value="${fxEscape(item?.phone || "")}"></div>${item ? "" : `<div class="field full"><label class="required">初始密码</label><div class="password-control"><input id="fx-customer-password" type="password" value="Trace@2026" autocomplete="new-password"><button type="button" class="icon-button password-toggle" data-action="toggle-password" data-target="fx-customer-password" aria-controls="fx-customer-password" aria-pressed="false" aria-label="显示密码" title="显示密码">${icon("eye", "○")}</button></div></div>`}${fxCustomerFileField("fx-customer-license", "营业执照", item, "license")}${fxCustomerFileField("fx-customer-legal", "法人身份证", item, "legalId")}${resetPasswordAction}</div>`, `<button class="button" data-action="close-modal">取消</button><button class="button primary" data-action="fx-confirm-customer">保存</button>`, true); }
+    if (state.modal === "fx-customer") {
+      const item = customers.find(row => row.id === state.selectedCustomerId);
+      const editPassword = item ? `
+        <div class="field full"><label for="fx-customer-current-password">当前密码</label>
+          <div class="form-grid customer-password-row"><input id="fx-customer-current-password" class="immutable-input" type="text" readonly autocomplete="off" spellcheck="false" value="${fxEscape(item.password)}">
+            <button class="button" type="button" data-action="cm-toggle-password-edit" aria-expanded="false" aria-controls="fx-customer-password-fields">修改密码</button></div>
+        </div>
+        <fieldset class="form-grid" id="fx-customer-password-fields" aria-label="修改密码" hidden disabled>
+          <div class="field"><label class="required" for="fx-customer-edit-password">新密码</label><input id="fx-customer-edit-password" type="password" required maxlength="20" autocomplete="new-password" placeholder="8～20 位，包含字母和数字"></div>
+          <div class="field"><label class="required" for="fx-customer-edit-confirm-password">确认新密码</label><input id="fx-customer-edit-confirm-password" type="password" required maxlength="20" autocomplete="new-password" placeholder="请再次输入新密码"></div>
+        </fieldset>` : "";
+      const account = item ? `<input id="fx-customer-account" class="immutable-input" value="${fxEscape(item.account)}" disabled aria-readonly="true" title="登录账号创建后不可修改">` : `<input id="fx-customer-account" autocomplete="off" spellcheck="false">`;
+      const password = item ? "" : `<div class="field full"><label class="required" for="fx-customer-password">初始密码</label><input id="fx-customer-password" type="text" autocomplete="off" spellcheck="false"></div>`;
+      const nameField = `<div class="field${item ? "" : " full"}"><label class="required" for="fx-customer-name">客户名称</label><input id="fx-customer-name" value="${fxEscape(item?.name || "")}"></div>`;
+      const phoneField = `<div class="field"><label class="required" for="fx-customer-phone">手机号</label><input id="fx-customer-phone" value="${fxEscape(item?.phone || "")}"></div>`;
+      const accountField = `<div class="field"><label${item ? "" : ' class="required"'} for="fx-customer-account">登录账号</label>${account}</div>`;
+      const documents = fxCustomerFileField("fx-customer-license", "营业执照", item, "license") + fxCustomerFileField("fx-customer-legal", "法人身份证", item, "legalId");
+      const form = item ? `<div class="customer-edit-form">
+        <section><h3>客户资料</h3><div class="form-grid">${nameField}${phoneField}${fxReadonlyCompanyFields(item)}</div></section>
+        <section><h3>证照资料</h3><div class="form-grid">${documents}</div></section>
+        <section><h3>登录信息</h3><div class="form-grid">${accountField}${editPassword}</div></section>
+      </div>` : `<div class="form-grid">${nameField}${accountField}${phoneField}${password}${documents}</div>`;
+      return fxModalShell(item ? "编辑客户账号" : "新建客户账号", "", form, `<button class="button" data-action="close-modal">取消</button><button class="button primary" data-action="fx-confirm-customer">保存</button>`, true);
+    }
     if (state.modal === "fx-withdrawal-detail") {
       const item = withdrawals[state.selectedWithdrawalIndex];
       const product = fxProductForRecord(item);
@@ -669,7 +703,8 @@ function customerOrders() {
       const body = isSubmissionWithdrawal
         ? `<div class="confirm-list"><div class="confirm-row"><span>产品名称</span><strong>${fxEscape(data.product || "—")}</strong></div><div class="confirm-row"><span>产品批次</span><strong class="mono">${fxEscape(data.batch || "—")}</strong></div><div class="confirm-row"><span>申请类型</span><strong>${fxEscape(data.applicationType || "已有产品追加绑定")}</strong></div><div class="confirm-row"><span>订单号</span><strong class="mono">${fxEscape(data.orderNo || "—")}</strong></div><div class="confirm-row"><span>申请码段</span><strong class="mono">${fxEscape(data.range || "—")}</strong></div><div class="confirm-row"><span>申请数量</span><strong>${formatNumber(data.amount || 0)} 枚</strong></div></div>`
         : `<div class="confirm-list"><div class="confirm-row"><span>对象</span><strong>${fxEscape(data.subject || "-")}</strong></div><div class="confirm-row"><span>操作</span><strong>${fxEscape(data.operation || "-")}</strong></div></div>`;
-      return fxModalShell(data.title || "请确认", data.subtitle || "此操作需要二次确认。", `${body}${passwordCheck}`, `<button class="button" data-action="close-modal">取消</button><button class="button ${data.danger ? "danger" : "primary"}" data-action="fx-confirm-generic">${isSubmissionWithdrawal ? "确认撤回" : "确认"}</button>`);
+      const confirmLabel = data.kind === "toggle-customer" ? `确认${data.nextStatus}` : isSubmissionWithdrawal ? "确认撤回" : "确认";
+      return fxModalShell(data.title || "请确认", data.subtitle || "此操作需要二次确认。", `${body}${passwordCheck}`, `<button class="button" data-action="close-modal">取消</button><button class="button ${data.danger ? "danger" : "primary"}" data-action="fx-confirm-generic">${confirmLabel}</button>`);
     }
     if (state.modal === "fx-reset-history") { const item = withdrawals.find(row => row.no === state.modalData?.withdrawalNo); const record = orders.flatMap(order => order.activations || []).find(row => row.withdrawalNo === item?.no); return fxModalShell("撤回申请详情", item ? item.product : "撤回记录不存在", `<div class="confirm-list"><div class="confirm-row"><span>撤回原因</span><strong>${fxEscape(item?.reason || record?.withdrawalReason || "—")}</strong></div><div class="confirm-row"><span>审批结果</span><strong>${fxEscape(item?.status || "—")}</strong></div><div class="confirm-row"><span>审批时间</span><strong>${fxEscape(item?.decidedAt || record?.resetTime || "—")}</strong></div><div class="confirm-row"><span>操作人</span><strong>${fxEscape(record?.resetOperator || "—")}</strong></div><div class="confirm-row"><span>重置码段</span><strong class="mono">${fxEscape(item?.resetRanges?.join("、") || record?.range || "—")}</strong></div><div class="confirm-row"><span>重置数量</span><strong>${formatNumber(item?.rollbackAmount || record?.amount || 0)} 枚</strong></div></div>`, `<button class="button primary" data-action="fx-back-order-detail">返回订单详情</button>`); }
     if (state.modal === "fx-activation") {
@@ -688,6 +723,14 @@ function customerOrders() {
         ? Math.min(requestedAmount, preferredAvailable)
         : preferredAvailable;
       const previewRange = preferred ? fxReviewActivationRange(preferred, initialAmount, product) : "";
+      if (product.transfer) {
+        const body = `${omTransferSummary(product.transfer, product.requestedRange, requestedAmount)}
+          <div class="field"><label for="fx-activation-order">关联订单</label><input id="fx-activation-order" readonly value="${fxEscape(preferredOrderNo)}"></div>
+          <input type="hidden" id="fx-activation-amount" value="${requestedAmount}">
+          ${previewRange ? "" : '<p class="danger-text">申请码段或目标品类已不可用，请重新核对。</p>'}`;
+        return fxModalShell("审核通过并激活", "按客户申请的原始码段激活。", body,
+          `<button class="button" data-action="close-modal">取消</button>${previewRange ? fxApproveBindingButton(product, "fx-confirm-activation", product.id) : ""}`, true);
+      }
       const note = combined
         ? `<p class="modal-note">以上关联订单、激活数量和码段由客户预填，运营端仍可根据审核情况进行调整。</p>`
         : "";
@@ -697,7 +740,7 @@ function customerOrders() {
           ? `客户已指定订单 ${product.preferredOrderNo}，仍可在审核时调整。`
           : "选择关联订单和本次激活数量，一步完成审核与码段关联。";
       const body = `<div class="form-grid"><div class="field full bind-product-picker activation-order-picker"><label class="required" for="fx-activation-order-search">关联订单</label><input id="fx-activation-order-search" class="bind-product-search activation-order-search" type="text" value="${fxEscape(preferred?.no || "")}" placeholder="选择订单" readonly role="combobox" aria-controls="fx-activation-order-options" aria-expanded="false"><div id="fx-activation-order-options" class="bind-product-options activation-order-options" role="listbox">${available.map(item => { const availableAmount = fxOrderAvailableAmount(item, excludeProductId); return `<button type="button" class="bind-product-option activation-order-option" role="option" data-action="fx-select-activation-order" data-no="${fxEscape(item.no)}" data-available="${availableAmount}"><span class="mono">${fxEscape(item.no)}</span><small>可用 ${formatNumber(availableAmount)} 枚</small></button>`; }).join("")}</div><input id="fx-activation-order" type="hidden" value="${fxEscape(preferred?.no || "")}"></div><div class="field full"><label class="required" for="fx-activation-amount">本次激活数量</label><input id="fx-activation-amount" type="number" min="1" max="${preferredAvailable}" value="${initialAmount}"><span id="fx-activation-available" class="field-help">订单可用码量：${formatNumber(preferredAvailable)} 枚</span></div><div class="field full"><label for="fx-activation-range-preview">绑定码段预览</label><input id="fx-activation-range-preview" class="mono immutable-input" value="${fxEscape(previewRange || "暂无可分配码段")}" readonly aria-readonly="true" aria-live="polite"></div></div>${note}`;
-      return fxModalShell("审核通过并激活", subtitle, body, `<button class="button" data-action="close-modal">取消</button><button class="button primary" data-action="fx-confirm-activation">通过并激活</button>`);
+      return fxModalShell("审核通过并激活", subtitle, body, `<button class="button" data-action="close-modal">取消</button>${fxApproveBindingButton(product, "fx-confirm-activation", product.id)}`);
     }
     if (state.modal === "fx-reject") { const product = products.find(item => item.id === state.drawerProductId); return fxModalShell("驳回绑定申请", `${product.name} 的产品资料与绑定申请将一并驳回。`, `<div class="field"><label class="required">驳回原因</label><textarea id="fx-reject-reason" placeholder="必填，允许换行，去除首尾空白后最多 500 个字符"></textarea></div>`, `<button class="button" data-action="close-modal">取消</button><button class="button danger" data-action="fx-confirm-reject">确认驳回</button>`); }
     if (state.modal === "fx-withdraw-decision") { const item = withdrawals[state.selectedWithdrawalIndex]; const reject = state.modalData?.decision === "reject"; const segments = fxResolvedWithdrawalSegments(item); const amount = item.requestedAmount || segments.reduce((sum, segment) => sum + Number(segment.amount || 0), 0); return fxModalShell(reject ? "驳回撤回申请" : "确认通过撤回申请", reject ? "填写驳回原因并通知客户。" : "请核对以下码段；确认后将逐段重置，且无法在本次审批中撤销。", `<div class="confirm-list"><div class="confirm-row"><span>产品名称</span><strong>${fxEscape(item.product)}</strong></div><div class="confirm-row"><span>客户名称</span><strong>${fxEscape(item.customer)}</strong></div><div class="confirm-row"><span>撤回范围</span><strong>${item.scope === "segments" ? "选定撤回码段" : "整产品关联码段"}</strong></div><div class="confirm-row"><span>撤回码段</span>${fxWithdrawalRangeMarkup(item)}</div><div class="confirm-row"><span>撤回数量</span><strong>${formatNumber(amount)} 枚</strong></div><div class="confirm-row"><span>申请原因</span><strong>${fxEscape(item.reason)}</strong></div></div>${reject ? `<div class="field modal-field"><label class="required">驳回原因</label><textarea id="fx-withdraw-reject-reason" placeholder="必填，允许换行，去除首尾空白后最多 500 个字符"></textarea></div>` : ""}`, `<button class="button" data-action="close-modal">取消</button><button class="button ${reject ? "danger" : "primary"}" data-action="fx-confirm-withdraw-decision">确认${reject ? "驳回" : "通过并重置"}</button>`); }

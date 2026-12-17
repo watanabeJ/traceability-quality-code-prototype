@@ -80,9 +80,9 @@ function omLineStats(order, line) {
   const pending = fxOrderPendingRequests(order.no).filter(row => inside(row.range)).reduce((sum, row) => sum + Number(row.amount || 0), 0);
   return { active, pending, available: omCancelled(order) ? 0 : Math.max(0, line.quantity - active - pending) };
 }
-function omLineRanges(order, line, excludeProductId = null, excludeRequestId = null) {
+function omLineRanges(order, line, excludeProductId = null, excludeRequestId = null, transfer = null) {
   if (!line || omCancelled(order)) return [];
-  return fxOrderFreeRanges(order, excludeProductId, excludeRequestId).filter(row =>
+  return fxOrderFreeRanges(order, excludeProductId, excludeRequestId, !!transfer).filter(row =>
     fxCodeRangeContains(omRange(line.first, line.last), row.range));
 }
 function omEditorLine(order, product = null) {
@@ -94,8 +94,63 @@ function omEditorLine(order, product = null) {
 function omBindingRanges(order, productId = null) {
   if (!omIsOrder(order)) return fxOrderFreeRanges(order, productId);
   const line = omEditorLine(order, products.find(row => fxSameId(row.id, productId)));
-  return omLineRanges(order, line, productId, state.editorBindRequestId);
+  return omLineRanges(order, line, productId, state.editorBindRequestId, omEditorTransfer());
 }
+function omEditorTransfer() {
+  if (state.editorBindRequestId) return bindRequests.find(r => fxSameId(r.id, state.editorBindRequestId))?.transfer;
+  if (state.editorProductId) return products.find(p => fxSameId(p.id, state.editorProductId))?.transfer;
+  return state.editorTransfer;
+}
+function omTarget(line, transfer = state.omTransfer) {
+  if (!transfer) return line;
+  const category = fxCategories().find(c => fxSameId(c.id, transfer.targetId));
+  return category && { categoryId: category.id, category: category.name, productNumber: category.productNumber, remark: "" };
+}
+function omTransferError(line, transfer) {
+  if (!transfer) return "";
+  const target = omTarget(line, transfer);
+  if (!line || !fxSameId(transfer.lineId, line.id) || !target || omProductMatches(target, line) ||
+      fxCategoryForRecord(target)?.status !== "启用") return "请选择其他启用的产品大类";
+  if (!transfer.reason.trim()) return "请填写调剂原因";
+  if (!transfer.confirmed) return "请确认该批标签尚未投入流通";
+  return "";
+}
+function omTransferSummary(transfer, range = "", amount = 0) {
+  if (!transfer) return "";
+  return `<section class="om-transfer-summary"><strong>跨品类绑定</strong>
+    <span>原产品大类　${fxEscape(transfer.from)}</span><span>实际绑定大类　${fxEscape(transfer.to)}</span>
+    ${range ? `<span>申请码段　${fxEscape(range)}（${formatNumber(amount)} 个码）</span>` : ""}
+    <div>调剂原因　${fxEscape(transfer.reason)}</div></section>`;
+}
+function omChoice(order, line) {
+  const t = state.omTransfer;
+  const options = fxCategories().filter(c => c.status === "启用" && !fxSameId(c.id, line.categoryId))
+    .sort((a,b) => a.productNumber.localeCompare(b.productNumber));
+  const amount = omLineRanges(order, line, null, null, t).reduce((sum, r) => sum + r.amount, 0);
+  const controls = `<div class="om-transfer">
+    <div class="om-mode"><div class="om-switch">${["原品类绑定","跨品类绑定"].map((label,i) =>
+      `<button data-action="om-mode" data-cross="${i}" aria-pressed="${!!i === !!t}">${label}</button>`).join("")}</div>
+      <span>原产品大类　<b>${fxEscape(line.category)}（${line.productNumber}）</b></span>
+      <span>${t ? "可调剂" : "待绑定"}　<b>${formatNumber(amount)}</b></span></div>
+    ${t && amount ? `<div class="om-transfer-fields"><div class="field"><label class="required" for="om-target">目标产品大类</label>
+      <select id="om-target"><option value="">请选择产品大类</option>${options.map(c => `<option value="${fxEscape(c.id)}" ${fxSameId(c.id,t.targetId) ? "selected" : ""}>${fxEscape(c.name)}（${c.productNumber}）</option>`).join("")}</select></div>
+      <div class="field"><label class="required" for="om-reason">调剂原因</label><input id="om-reason" value="${fxEscape(t.reason)}" placeholder="填写本次跨品类使用余码的原因"></div></div>
+      <label class="om-verify"><input id="om-verify" type="checkbox" ${t.confirmed ? "checked" : ""}>我已确认本次调剂的标签尚未用于原产品流通</label>
+      <div id="om-modal-error" role="alert" class="danger-text"></div>` : ""}</div>`;
+  return controls + (amount ? fxBindChoiceMarkup(order, "om-bind-existing", "om-bind-new", line.category)
+    : `<p>当前明细没有可调剂的余码。已重置的码仅可用于原品类绑定。</p>`);
+}
+document.addEventListener("input", ({target}) => {
+  const t = state.omTransfer;
+  if (!t || !target.closest(".om-transfer")) return;
+  if (target.id === "om-reason") t.reason = target.value;
+  if (target.id === "om-verify") t.confirmed = target.checked;
+  if (target.id === "om-target") {
+    t.targetId = target.value;
+    t.to = target.selectedOptions[0].textContent;
+  }
+  document.getElementById("om-modal-error").textContent = "";
+});
 function omCancelReason(order) {
   if (omCancelled(order)) return "订单已撤销";
   if ((order.activations || []).some(row => Number(row.amount) > 0)
@@ -403,34 +458,22 @@ function omCategoryFromInput(value) {
     || category.name.toLowerCase() === term
     || String(category.productNumber) === term);
 }
-function omRecentCategories(limit = 5) {
-  const active = fxCategories().filter(category => category.status === "启用");
-  const seen = new Set();
-  const recent = [];
-  [...orders].sort((left, right) => String(right.createdAt || right.created || "").localeCompare(String(left.createdAt || left.created || ""))).forEach(order => {
-    (order.lines || [order]).forEach(line => {
-      const category = active.find(item =>
-        fxSameId(item.id, line.categoryId)
-        || item.productNumber === line.productNumber
-        || item.name === line.category);
-      if (!category || seen.has(category.id)) return;
-      seen.add(category.id);
-      recent.push(category);
-    });
-  });
-  return recent.slice(0, limit);
+function omActiveCategoriesByNumber() {
+  return fxCategories()
+    .filter(category => category.status === "启用")
+    .sort((left, right) => Number(left.productNumber) - Number(right.productNumber)
+      || String(left.productNumber).localeCompare(String(right.productNumber))
+      || left.name.localeCompare(right.name, "zh-CN"));
 }
 function omCategorySearchOptions(rawTerm = "", lineId = "") {
   const term = String(rawTerm || "").trim().toLowerCase();
-  const matches = term
-    ? fxCategories().filter(category => category.status === "启用"
-      && `${category.name} ${category.productNumber}`.toLowerCase().includes(term)).slice(0, 10)
-    : omRecentCategories();
+  const matches = omActiveCategoriesByNumber().filter(category => !term
+    || `${category.name} ${category.productNumber}`.toLowerCase().includes(term));
   const empty = !matches.length
-    ? `<div class="customer-picker-empty">${term ? "未找到匹配的产品大类" : "暂无最近使用的产品大类"}</div>`
+    ? `<div class="customer-picker-empty">${term ? "未找到匹配的产品大类" : "暂无可用产品大类"}</div>`
     : "";
   const options = matches.map(category => `<button type="button" class="customer-picker-option om-category-option" role="option" data-action="om-select-category" data-line-id="${fxEscape(lineId)}" data-id="${fxEscape(category.id)}"><span class="customer-picker-option-copy"><strong>${fxEscape(category.name)}</strong></span><span class="om-category-option-number">${fxEscape(category.productNumber)}</span></button>`).join("");
-  return `${empty}${matches.length ? `<div class="customer-picker-caption">${term ? "搜索结果" : "最近使用"}</div>${options}` : ""}<button type="button" class="customer-picker-option create-option" role="option" data-action="om-new-category" data-line-id="${fxEscape(lineId)}"><span class="om-create-plus" aria-hidden="true">+</span><span>新建产品类别</span></button>`;
+  return `${empty}${matches.length ? `<div class="customer-picker-caption">${term ? "搜索结果" : "全部产品大类"}</div>${options}` : ""}<button type="button" class="customer-picker-option create-option" role="option" data-action="om-new-category" data-line-id="${fxEscape(lineId)}"><span class="om-create-plus" aria-hidden="true">+</span><span>新建产品类别</span></button>`;
 }
 function omHideCategoryOptions() {
   const layer = document.getElementById("om-category-options-layer");
@@ -458,7 +501,7 @@ function omPositionCategoryOptions(input) {
     layer.style.bottom = "auto";
   }
 }
-function omShowCategoryOptions(input) {
+function omShowCategoryOptions(input, term = "") {
   if (!input) return;
   let layer = document.getElementById("om-category-options-layer");
   if (!layer) {
@@ -469,7 +512,12 @@ function omShowCategoryOptions(input) {
     document.body.appendChild(layer);
   }
   layer.hidden = false;
-  layer.innerHTML = omCategorySearchOptions(input.value, input.dataset.omCategorySearch);
+  layer.innerHTML = omCategorySearchOptions(term, input.dataset.omCategorySearch);
+  layer.scrollTop = 0;
+  const selectedId = input.closest("tr").querySelector('[data-om-field="categoryId"]').value;
+  layer.querySelectorAll(".om-category-option").forEach(option => {
+    option.setAttribute("aria-selected", String(option.dataset.id === selectedId));
+  });
   input.setAttribute("aria-expanded", "true");
   omPositionCategoryOptions(input);
 }
@@ -533,10 +581,18 @@ function omSyncDraftQuantityLimits() {
     }
   });
 }
+function omQuantityUppercase(value) {
+  const amount = Number(value);
+  return Number.isSafeInteger(amount) && amount > 0 ? fxChineseIntegerUppercase(amount) : "";
+}
 function omDraftRow(line, index) {
   const categories = fxCategories().filter(row => row.status === "启用");
   const category = categories.find(row => fxSameId(row.id, line.categoryId));
-  return `<tr data-om-line="${line.id}"><td class="om-row-number">${index + 1}</td><td class="om-category-cell"><input class="om-category-input" type="search" data-om-category-search="${line.id}" value="${fxEscape(category?.name || "")}" placeholder="输入名称或产品号" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="om-category-options-layer" aria-expanded="false" aria-label="第 ${index + 1} 行产品大类" aria-describedby="om-category-error-${line.id}"><input type="hidden" data-om-field="categoryId" value="${fxEscape(line.categoryId || "")}"><span id="om-category-error-${line.id}" class="field-help danger-text" hidden>请选择已有产品大类，或点击“新建产品类别”</span></td><td class="mono om-product-number">${category?.productNumber || "—"}</td><td class="om-quantity-cell"><input data-om-field="quantity" type="number" min="1" max="99999999" maxlength="8" step="1" value="${line.quantity}" aria-label="第 ${index + 1} 行数量" aria-describedby="om-quantity-error-${line.id}" placeholder="输入数量"><span id="om-quantity-error-${line.id}" class="field-help danger-text" hidden></span></td><td><input data-om-field="remark" maxlength="20" value="${fxEscape(line.remark)}" aria-label="第 ${index + 1} 行备注" placeholder="选填"></td><td class="action-column"><button class="icon-button" data-action="om-remove-line" data-id="${line.id}" title="删除明细" aria-label="删除第 ${index + 1} 行">${icon("trash-2", "×")}</button></td></tr>`;
+  const quantityCells = `<td class="om-quantity-cell">
+    <input data-om-field="quantity" type="number" min="1" max="99999999" maxlength="8" step="1" value="${line.quantity}" aria-label="第 ${index + 1} 行数量" aria-describedby="om-quantity-uppercase-${line.id} om-quantity-error-${line.id}" placeholder="输入数量">
+    <span id="om-quantity-error-${line.id}" class="field-help danger-text" hidden></span></td>
+    <td id="om-quantity-uppercase-${line.id}" class="om-quantity-uppercase">${omQuantityUppercase(line.quantity)}</td>`;
+  return `<tr data-om-line="${line.id}"><td class="om-row-number">${index + 1}</td><td class="om-category-cell"><input class="om-category-input" type="search" data-om-category-search="${line.id}" value="${fxEscape(category?.name || "")}" placeholder="输入名称或产品号" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="om-category-options-layer" aria-expanded="false" aria-label="第 ${index + 1} 行产品大类" aria-describedby="om-category-error-${line.id}"><input type="hidden" data-om-field="categoryId" value="${fxEscape(line.categoryId || "")}"><span id="om-category-error-${line.id}" class="field-help danger-text" hidden>请选择已有产品大类，或点击“新建产品类别”</span></td><td class="mono om-product-number">${category?.productNumber || "—"}</td>${quantityCells}<td><input data-om-field="remark" maxlength="20" value="${fxEscape(line.remark)}" aria-label="第 ${index + 1} 行备注" placeholder="选填"></td><td class="action-column"><button class="icon-button" data-action="om-remove-line" data-id="${line.id}" title="删除明细" aria-label="删除第 ${index + 1} 行">${icon("trash-2", "×")}</button></td></tr>`;
 }
 function omDraftTotalAmount() {
   return omDraft().lines.reduce((sum, line) => sum + (Number(line.quantity) || 0), 0);
@@ -563,7 +619,7 @@ function omCreatePage() {
   requestAnimationFrame(() => {
     if (state.opsPage === "codes" && !state.omResult && document.getElementById("om-draft-lines")) omSyncDraftQuantityLimits();
   });
-  return `<div class="page om-create-page">${pageHeader("创建订单", "", back)}<section class="detail-section"><h3>订单信息</h3><div class="form-grid om-order-info-grid">${omCustomerPicker(draft.customerId)}<div class="field"><label for="om-company">公司号</label><input id="om-company" readonly value="${fxEscape(customer?.companyNumber || "")}" placeholder="自动带入"></div><div class="field"><label class="required" for="om-version">版本号</label><select id="om-version">${Array.from({ length: 9 }, (_, index) => `<option ${String(index + 1) === draft.version ? "selected" : ""}>${index + 1}</option>`).join("")}</select></div></div></section><section class="detail-section"><div class="detail-title-row"><h3>品类明细</h3></div><div class="table-scroll"><table class="om-lines-form" data-sequence="off" data-pagination="off"><thead><tr><th>序号</th><th>产品大类</th><th>产品号</th><th>码数量</th><th>备注</th><th class="action-column">操作</th></tr></thead><tbody id="om-draft-lines">${draft.lines.map(omDraftRow).join("")}</tbody><tfoot><tr class="om-add-category-row"><td colspan="6"><button type="button" class="om-add-category-row-button" data-action="om-add-line">${icon("plus", "+")}添加品类</button></td></tr></tfoot></table></div><div class="om-total">订单码量：<strong id="om-total">${formatNumber(draftTotal)}</strong> 个码<div id="om-total-uppercase" class="om-total-uppercase" aria-live="polite">中文大写：${fxChineseIntegerUppercase(draftTotal)}</div></div></section><section class="detail-section om-order-note-section"><h3>订单备注</h3><div class="field"><textarea id="om-note" maxlength="500" aria-label="订单备注" placeholder="选填">${fxEscape(draft.note)}</textarea></div></section><div id="om-create-error" class="danger-text" role="alert"></div><div class="om-form-actions"><button class="button" data-nav="orders">取消</button><button class="button primary" data-action="om-generate">${icon("qr-code", "")}创建订单并生成码包</button></div></div>`;
+  return `<div class="page om-create-page">${pageHeader("创建订单", "", back)}<section class="detail-section"><h3>订单信息</h3><div class="form-grid om-order-info-grid">${omCustomerPicker(draft.customerId)}<div class="field"><label for="om-company">公司号</label><input id="om-company" readonly value="${fxEscape(customer?.companyNumber || "")}" placeholder="自动带入"></div><div class="field"><label class="required" for="om-version">版本号</label><select id="om-version">${Array.from({ length: 9 }, (_, index) => `<option ${String(index + 1) === draft.version ? "selected" : ""}>${index + 1}</option>`).join("")}</select></div></div></section><section class="detail-section"><div class="detail-title-row"><h3>品类明细</h3></div><div class="table-scroll"><table class="om-lines-form" data-sequence="off" data-pagination="off"><thead><tr><th>序号</th><th>产品大类</th><th>产品号</th><th>码数量</th><th>中文大写</th><th>备注</th><th class="action-column">操作</th></tr></thead><tbody id="om-draft-lines">${draft.lines.map(omDraftRow).join("")}</tbody><tfoot><tr class="om-add-category-row"><td colspan="7"><button type="button" class="om-add-category-row-button" data-action="om-add-line">${icon("plus", "+")}添加品类</button></td></tr></tfoot></table></div><div class="om-total">订单码量：<strong id="om-total">${formatNumber(draftTotal)}</strong> 个码<div id="om-total-uppercase" class="om-total-uppercase" aria-live="polite">中文大写：${fxChineseIntegerUppercase(draftTotal)}</div></div></section><section class="detail-section om-order-note-section"><h3>订单备注</h3><div class="field"><textarea id="om-note" maxlength="500" aria-label="订单备注" placeholder="选填">${fxEscape(draft.note)}</textarea></div></section><div id="om-create-error" class="danger-text" role="alert"></div><div class="om-form-actions"><button class="button" data-nav="orders">取消</button><button class="button primary" data-action="om-generate">${icon("qr-code", "")}创建订单并生成码包</button></div></div>`;
 }
 function omLedgerRows(customer = false) {
   const filter = state.omFilters || {};
@@ -648,6 +704,69 @@ function omDetailPage(original) {
   const actions = `<button class="button" data-nav="orders">${icon("arrow-left", "")}返回订单台账</button>${state.portal === "ops" ? `<button class="button" data-action="om-history" data-no="${order.no}">${icon("history", "")}下载记录</button>` : ""}`;
   return `<div class="page order-detail-page">${pageHeader("订单详情", "", actions)}<section class="detail-section"><h3>订单信息</h3><dl class="detail-grid order-detail-grid">${fields.map(([label, value, className = "", raw = false]) => `<div class="detail-item ${className}"><dt>${label}</dt><dd class="${label === "订单备注" ? "order-note-detail" : ""}">${raw ? value : fxEscape(value)}</dd></div>`).join("")}</dl></section><section class="detail-section"><div class="detail-title-row"><h3>品类明细</h3></div><div class="table-shell"><div class="table-scroll"><table class="om-detail-lines" data-sequence="off"><thead><tr><th>序号</th><th>产品大类</th><th>产品号</th><th>备注</th><th>数量</th><th>序号</th><th>已绑定</th><th>绑定申请中</th><th>待绑定</th><th class="action-column">操作</th></tr></thead><tbody>${lines}</tbody></table></div></div></section></div>`;
 }
+function omReusePreferences() {
+  return fxStore.get(`reuse-history:${fxCurrentCustomer().id}`, {});
+}
+function omReusableProducts(line, preferences = omReusePreferences()) {
+  const customer = fxCurrentCustomer();
+  return products.filter(product => product.details && product.name &&
+    preferences[product.id] !== "removed" &&
+    fxRecordBelongsToCustomer(product, customer) && omProductMatches(product, omTarget(line)));
+}
+function omReuseModal(order, line) {
+  const history = state.omReuse;
+  const preferences = omReusePreferences();
+  const candidates = omReusableProducts(line, preferences);
+  const removing = candidates.find(item => fxSameId(item.id, history.removing));
+  if (removing) {
+    return fxModalShell("移除历史产品资料", "",
+      `<p>确定将「${fxEscape(removing.name)}」${removing.batch ? `（批次 ${fxEscape(removing.batch)}）` : ""}从复用列表中移除吗？</p>
+       <p>移除后将无法从列表中再次使用这份资料。原产品、订单、绑定和审核记录、二维码展示及已复用的产品均不受影响。</p>`,
+      `<button class="button" data-action="om-reuse-list">取消</button><button class="button danger" data-action="om-reuse-confirm" data-id="${fxEscape(removing.id)}">确认移除</button>`);
+  }
+  const source = candidates.find(item => fxSameId(item.id, history.preview));
+  if (source) {
+    const details = fxNormalizeDetails(fxClone(source.details));
+    const sections = fxEditorModules.map((module, index) => {
+      const fields = fxStandardFieldDefs[module].map(field => ({
+        name: field.label, value: details[field.key], files: details.fieldMedia[field.mediaKey]
+      })).concat(details.custom[module]);
+      if (module === "trace") fields.push(...details.trace.map(row => ({ name: row.date, value: row.content })));
+      const rows = fields.filter(row => row.value || row.files?.length).map(row =>
+        `<div><dt>${fxEscape(row.name)}</dt><dd>${fxEscape(row.value || "")}${(row.files || []).map(file => {
+          const src = fxFileSrc(file);
+          const name = fxEscape(fxFileName(file));
+          if (!src || !fxIsImageFile(file)) return `<span>${name}</span>`;
+          const stored = src.startsWith("product-image:");
+          return `<button type="button" class="scan-inline-image" data-action="om-reuse-image" ${stored ? `data-product-image="${fxEscape(src)}" disabled` : ""}><img ${stored ? "" : `src="${fxEscape(src)}"`} alt="${name}"></button>`;
+        }).join("")}</dd></div>`).join("");
+      return `<section class="detail-section"><h2>${productSteps[index]}</h2><dl class="om-reuse-details">${rows || "暂无资料"}</dl></section>`;
+    }).join("");
+    return fxModalShell("查看历史产品资料", source.name, sections,
+      `<button class="button" data-action="om-reuse-list">返回列表</button><button class="button primary" data-action="om-reuse-use" data-id="${fxEscape(source.id)}">使用</button>`, true);
+  }
+  line = omTarget(line);
+  const body = `<div data-reuse-history><div class="om-reuse-search"><input type="search" id="om-reuse-search" aria-label="搜索产品名称或批次" placeholder="搜索产品名称或批次" value="${fxEscape(history.term)}"><button class="button primary" data-action="om-reuse-search">查询</button><button class="button" data-action="om-reuse-reset">重置</button></div>
+    <div class="table-scroll">${omReuseTable(line, candidates, preferences)}</div></div>`;
+  return fxModalShell("复用历史产品资料", `${order.no} · ${fxCurrentCategoryName(line)}`, body,
+    `<button class="button" data-action="om-bind-back">返回选择</button>`, true);
+}
+function omReuseTable(line, candidates, preferences) {
+  const time = item => item.detailsUpdatedAt || item.submitted || item.decidedAt || "";
+  const pinned = item => preferences[item.id] === "pinned";
+  const term = state.omReuse.term.trim().toLowerCase();
+  const matches = candidates.filter(item => `${item.name} ${item.batch || ""}`.toLowerCase().includes(term))
+    .sort((a, b) => pinned(b) - pinned(a) || time(b).localeCompare(time(a)));
+  const rows = matches.map(item => {
+    const id = fxEscape(item.id);
+    return `<tr data-reuse-id="${id}"><td>${pinned(item) ? icon("pin", "置顶") : ""}${fxEscape(item.name)}</td><td>${fxEscape(item.batch || "—")}</td><td>${fxEscape(fxCurrentCategoryName(line))}</td><td>${fxEscape(time(item) || "—")}</td><td><div class="actions">
+      <button class="text-action" data-action="om-reuse-view" data-id="${id}">查看</button><button class="text-action" data-action="om-reuse-use" data-id="${id}">使用</button>
+      <button class="text-action" data-action="om-reuse-${pinned(item) ? "unpin" : "pin"}" data-id="${id}">${pinned(item) ? "取消置顶" : "置顶"}</button>
+      <button class="text-action danger-text" data-action="om-reuse-remove" data-id="${id}">移除</button>
+    </div></td></tr>`;
+  }).join("");
+  return `<table><thead><tr><th>产品名称</th><th>产品批次</th><th>产品大类</th><th>最后修改时间</th><th>操作</th></tr></thead><tbody>${rows || `<tr><td colspan="5" class="empty">${term ? "没有匹配的历史产品" : "该品类暂无历史资料"}</td></tr>`}</tbody></table>`;
+}
 function omModal() {
   const order = orders.find(row => row.no === state.selectedOrderNo);
   if (!omCanAccess(order)) return fxModalShell("订单不可用", "", "<p>请关闭窗口并刷新页面。</p>", '<button class="button" data-action="close-modal">关闭</button>');
@@ -679,17 +798,18 @@ function omModal() {
     const records = state.omBindingRowsByLine?.[line.id] || "";
     const header = "<tr><th>产品名称</th><th>产品大类</th><th>产品批次</th><th>数量</th><th>序号</th><th>申请时间</th><th>状态</th><th>处理时间</th><th>操作人</th><th class=\"action-column\">操作</th></tr>";
     const empty = '<tr><td colspan="10">暂无绑定记录</td></tr>';
-    return fxModalShell("绑定记录", `${line.category} · 序号 ${omRange(line.first, line.last)}`, `<div class="table-scroll"><table class="line-binding-table" data-sequence="off"><thead>${header}</thead><tbody>${records || empty}</tbody></table></div>`, '<button class="button" data-action="close-modal">关闭</button>', true);
+    return fxModalShell("绑定记录", `原产品大类 ${line.category}（${line.productNumber}） · 序号 ${omRange(line.first, line.last)}`, `<div class="table-scroll"><table class="line-binding-table" data-sequence="off"><thead>${header.replace("产品大类", "实际绑定大类")}</thead><tbody>${records || empty}</tbody></table></div>`, '<button class="button" data-action="close-modal">关闭</button>', true);
   }
   const line = omLine(order, state.omLineId);
   if (!line) return "";
-  const available = omLineStats(order, line).available;
-  const sources = omLineRanges(order, line);
+  if (state.modal === "om-reuse" && fxEnabledCustomerSession()) return omReuseModal(order, line);
+  const sources = omLineRanges(order, line, null, null, state.omTransfer);
+  const available = sources.reduce((n,r) => n+r.amount, 0);
   const maxContiguous = Math.max(0, ...sources.map(row => Number(row.amount) || 0));
   if (state.modal === "om-bind-choice" && state.portal === "customer") {
-    return fxModalShell("申请绑定产品", `${order.no} · ${order.customer || "—"}`, fxBindChoiceMarkup(order, "om-bind-existing", "om-bind-new", line.category), '<button class="button" data-action="close-modal">取消</button>', true);
+    return fxModalShell("申请绑定产品", `${order.no} · ${order.customer || "—"}`, omChoice(order, line), '<button class="button" data-action="close-modal">取消</button>', true);
   }
-  const matches = products.filter(product => fxRecordBelongsToCustomer(product, fxCustomerForRecord(order)) && product.status === "已激活" && omProductMatches(product, line));
+  const matches = products.filter(product => fxRecordBelongsToCustomer(product, fxCustomerForRecord(order)) && product.status === "已激活" && omProductMatches(product, omTarget(line)));
   const backAction = state.portal === "customer"
     ? '<button class="button" data-action="om-bind-back">返回选择</button>'
     : '<button class="button" data-action="close-modal">取消</button>';
@@ -700,13 +820,15 @@ function omModal() {
   const preview = omProposedBinding(order, line, amount);
   return fxModalShell("绑定产品", `${order.no} · ${order.customer || "—"}`, `<div class="form-grid"><div id="om-existing-field" class="form-grid" style="grid-column: 1 / -1">${fxBindProductPicker("om-bind-product", matches)}${emptyHint}</div><div class="field full"><label class="required" for="om-bind-amount">绑定数量</label><input id="om-bind-amount" type="number" min="1" max="${maxContiguous}" data-available="${available}" aria-describedby="om-bind-amount-hint om-bind-amount-error" step="1" value="${amount}"><span id="om-bind-amount-hint" class="field-help">剩余可用码量：${formatNumber(available)}</span><span id="om-bind-amount-error" class="field-help danger-text" role="alert" hidden></span></div><div class="field full"><label for="om-bind-range">序号</label><input id="om-bind-range" class="mono immutable-input" value="${fxEscape(preview?.range || "—")}" readonly aria-readonly="true"></div></div><div id="om-modal-error" class="danger-text" role="alert"></div>`, `${backAction}<button class="button primary" data-action="om-bind-confirm">下一步</button>`);
 }
-function omOpenNewProduct(order, line, amount, sourceRange, product = null) {
+function omOpenNewProduct(order, line, amount, sourceRange, product = null, template = null) {
   state.editorOrderLineId = line.id;
   state.editorProductId = product?.id || null;
-  state.editorDraft = product ? fxNormalizeDetails(fxClone(product.details)) : fxNewDraft();
-  state.editorDraft.category = line.category;
-  state.editorDraft.subcategory = line.remark;
-  if (!product) state.editorDraft.companyName = order.customerSnapshot?.name || order.customer;
+  const details = product?.details || template?.details;
+  state.editorDraft = details ? fxNormalizeDetails(fxClone(details)) : fxNewDraft();
+  state.editorTransfer = product ? product.transfer : state.omTransfer;
+  state.editorDraft.category = fxCurrentCategoryName(omTarget(line, state.editorTransfer || null));
+  state.editorDraft.subcategory = state.editorTransfer ? details?.subcategory || "" : line.remark || "";
+  if (!details) state.editorDraft.companyName = order.customerSnapshot?.name || order.customer;
   state.editorReadonly = false;
   state.editorOwner = state.portal;
   state.editorBindRequestId = null;
@@ -724,7 +846,7 @@ function omOpenNewProduct(order, line, amount, sourceRange, product = null) {
 }
 function omProposedBinding(order, line, amount) {
   if (!line || !Number.isSafeInteger(amount) || amount < 1) return null;
-  const source = omLineRanges(order, line).find(row => Number(row.amount) >= amount);
+  const source = omLineRanges(order, line, null, null, state.omTransfer).find(row => Number(row.amount) >= amount);
   return source ? { source: source.range, range: fxRequestedRange(source.range, amount) } : null;
 }
 function omValidateBindAmount(required = false) {
@@ -746,11 +868,13 @@ function omValidateBindAmount(required = false) {
   if (preview) preview.value = message ? "—" : omProposedBinding(order, omLine(order, state.omLineId), amount)?.range || "—";
   return !message;
 }
-function omValidateBinding(order, line, product, range) {
+function omValidateBinding(order, line, product, range, transfer = null) {
   if (!omIsOrder(order)) return "";
   if (omCancelled(order) || !line || !fxCodeRangeContains(omRange(line.first, line.last), range)) return "绑定范围必须属于原订单的同一条明细";
   if ((product?.customerId != null || product?.company) && !fxRecordBelongsToCustomer(product, fxCustomerForRecord(order))) return "只能绑定该订单所属客户的产品";
-  if (!omProductMatches(product, line)) return "产品大类必须与订单明细一致";
+  const error = omTransferError(line, transfer);
+  if (error) return error;
+  if (!omProductMatches(product, omTarget(line, transfer))) return "产品大类与绑定申请不一致";
   return "";
 }
 function fxInstallOrderManagement() {
@@ -782,10 +906,10 @@ function fxInstallOrderManagement() {
   fxStandardFieldControl = function (field, module) {
     const product = products.find(row => row.id === state.editorProductId);
     const order = orders.find(row => row.no === (state.editorTargetOrderNo || product?.requestedOrderNo));
-    if (field.key === "category" && omIsOrder(order)) return `<input value="${fxEscape(product?.category || fxCurrentCategoryName(omEditorLine(order, product)) || state.editorDraft?.category || "")}" readonly aria-label="产品大类">`;
+    if (field.key === "category" && omIsOrder(order)) return `<input value="${fxEscape(product?.category || omEditorTransfer() && state.editorDraft?.category || fxCurrentCategoryName(omEditorLine(order, product)) || state.editorDraft?.category || "")}" readonly aria-label="产品大类">`;
     if (field.key === "subcategory" && omIsOrder(order)) {
       const line = omEditorLine(order, product);
-      const value = line && !state.editorReadonly ? line.remark : state.editorDraft?.subcategory;
+      const value = line && !state.editorReadonly && !omEditorTransfer() ? line.remark : state.editorDraft?.subcategory;
       return `<input value="${fxEscape(value || "")}" readonly aria-label="产品子类">`;
     }
     return originalEditorControl(field, module);
@@ -795,7 +919,8 @@ function fxInstallOrderManagement() {
     if (!omIsOrder(order)) return originalRanges(order, amount, product);
     const range = fxRequestedRange(product?.requestedSourceRange, amount);
     const line = omLine(order, product?.orderLineId);
-    return !omValidateBinding(order, line, product, range) && fxRequestedRangeIsAvailable(order, product?.requestedSourceRange, range, amount, product?.id) ? range : "";
+    if (product?.transfer && (order.no !== product.requestedOrderNo || range !== product.requestedRange)) return "";
+    return !omValidateBinding(order, line, product, range, product?.transfer) && fxRequestedRangeIsAvailable(order, product?.requestedSourceRange, range, amount, product?.id, null, product?.transfer) ? range : "";
   };
   const originalReview = fxReviewDetailPage;
   fxReviewDetailPage = function () {
@@ -809,13 +934,15 @@ function fxInstallOrderManagement() {
     if (!omIsOrder(order)) return originalPersist(submit);
     const product = products.find(row => row.id === state.editorProductId);
     const line = omEditorLine(order, product);
-    const error = omValidateBinding(order, line, product || line, state.editorRequestedRange);
+    const transfer = product ? product.transfer : state.editorTransfer;
+    const actual = omTarget(line, transfer || null);
+    const error = omValidateBinding(order, line, product || actual, state.editorRequestedRange, transfer);
     if (error || !omCanAccess(order)) return showToast(error || "产品大类与订单明细不一致或订单无权访问"), false;
     const bound = product && (product.status === "已激活" || orders.some(row =>
       (row.activations || []).some(activation => fxActivationBelongsToProduct(activation, product))));
     if (state.editorDraft) {
-      state.editorDraft.category = bound ? product.category : fxCurrentCategoryName(line);
-      state.editorDraft.subcategory = line.remark || "";
+      state.editorDraft.category = bound ? product.category : fxCurrentCategoryName(actual);
+      if (!transfer) state.editorDraft.subcategory = line.remark || "";
     }
     if (state.omNewProduct && state.editorOwner === "ops") {
       const draft = state.editorDraft;
@@ -826,7 +953,7 @@ function fxInstallOrderManagement() {
         category: line.category, categoryId: line.categoryId, orderLineId: line.id, productNumber: line.productNumber, details: fxClone(draft), omCreatedByOps: true,
         status: submit ? "待审核" : "草稿", applicationType: "新建产品并绑定", requestedOrderNo: order.no,
         requestedSourceRange: state.editorRequestedSourceRange, requestedRange: state.editorRequestedRange, requestedAmount: Number(state.editorRequestedAmount),
-        submitted: submit ? omNow() : "", preferredOrderNo: order.no });
+        submitted: submit ? omNow() : "", detailsUpdatedAt: omNow(), preferredOrderNo: order.no });
       if (!product) products.unshift(item);
       state.editorProductId = item.id;
       fxSaveBusiness();
@@ -834,7 +961,7 @@ function fxInstallOrderManagement() {
     }
     if (!originalPersist(submit)) return false;
     const saved = products.find(row => row.id === state.editorProductId);
-    Object.assign(saved, { categoryId: line.categoryId, orderLineId: line.id, productNumber: line.productNumber });
+    Object.assign(saved, { categoryId: actual.categoryId, orderLineId: line.id, productNumber: actual.productNumber, transfer });
     fxSaveBusiness();
     return true;
   };
@@ -844,11 +971,11 @@ function fxInstallOrderManagement() {
     if (omIsOrder(order)) {
       const product = products.find(row => row.id === state.editorProductId);
       const line = omEditorLine(order, product);
-      const error = omValidateBinding(order, line, { ...product, category: state.editorDraft?.category }, state.editorRequestedRange);
+      const error = omValidateBinding(order, line, { ...product, category: state.editorDraft?.category }, state.editorRequestedRange, omEditorTransfer());
       if (error) return showToast(error), false;
       if (state.editorDraft) {
         state.editorDraft.category = product.category;
-        state.editorDraft.subcategory = line.remark || "";
+        if (!omEditorTransfer()) state.editorDraft.subcategory = line.remark || "";
       }
     }
     return originalPersistExisting(submit, asDraft);
@@ -872,7 +999,7 @@ document.addEventListener("input", event => {
   }
   if (target.matches("[data-om-category-search]")) {
     omSyncDraftCategory(target);
-    omShowCategoryOptions(target);
+    omShowCategoryOptions(target, target.value);
     return;
   }
   if (target.closest("[data-om-line]")) {
@@ -880,7 +1007,10 @@ document.addEventListener("input", event => {
     const row = omDraft().lines.find(line => line.id === target.closest("[data-om-line]").dataset.omLine);
     if (row && target.dataset.omField) row[target.dataset.omField] = target.value;
     omSyncDraftTotalDisplay();
-    if (target.dataset.omField === "quantity") omSyncDraftQuantityLimits();
+    if (target.dataset.omField === "quantity") {
+      target.closest("tr").querySelector(".om-quantity-uppercase").textContent = omQuantityUppercase(target.value);
+      omSyncDraftQuantityLimits();
+    }
   }
   if (target.id === "om-note") omDraft().note = target.value;
 });
@@ -918,13 +1048,19 @@ document.addEventListener("focusout", event => {
   }, 0);
 });
 document.addEventListener("keydown", event => {
+  if (event.target.id === "om-reuse-search" && event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    document.querySelector('[data-action="om-reuse-search"]').click();
+    return;
+  }
   if (event.target.matches("[data-om-category-search]") && ["ArrowDown", "Enter", "Escape"].includes(event.key)) {
     if (event.key === "Escape") {
       omHideCategoryOptions();
       event.target.blur();
       return;
     }
-    const option = document.querySelector("#om-category-options-layer .customer-picker-option");
+    const layer = document.getElementById("om-category-options-layer");
+    const option = layer?.querySelector('[aria-selected="true"]') || layer?.querySelector(".customer-picker-option");
     if (!option) return;
     event.preventDefault();
     if (event.key === "ArrowDown") option.focus();
@@ -974,10 +1110,15 @@ document.addEventListener("click", async event => {
   if (action === "fx-approve-bind-request" || action === "fx-confirm-activation") {
     const request = action === "fx-approve-bind-request" ? bindRequests.find(row => fxSameId(row.id, target.dataset.id)) : products.find(row => row.id === state.drawerProductId);
     const related = orders.find(row => row.no === (request?.orderNo || request?.requestedOrderNo));
+    if (fxCustomerForRecord(related || request)?.status === "禁用") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return showToast("客户已禁用，暂不能通过绑定申请");
+    }
     if (omIsOrder(related)) {
       const product = action === "fx-approve-bind-request" ? fxProductForRecord(request) : request;
       const range = action === "fx-confirm-activation" ? fxReviewActivationRange(related, Number(fxRead("fx-activation-amount")), product) : request.range;
-      const error = omValidateBinding(related, omLine(related, request?.orderLineId), product, range);
+      const error = omValidateBinding(related, omLine(related, request?.orderLineId), product, range, request.transfer);
       if (error || (action === "fx-confirm-activation" && fxRead("fx-activation-order") !== related.no)) {
         event.preventDefault(); event.stopImmediatePropagation(); return showToast(error || "不能更换绑定申请的订单");
       }
@@ -1106,14 +1247,107 @@ document.addEventListener("click", async event => {
       state.modal = "om-cancel-info";
       return render();
     }
-    if (["om-bind-existing", "om-bind-new", "om-bind-back"].includes(action)) {
+    if (action === "om-mode" && state.modal === "om-bind-choice" && fxEnabledCustomerSession()) {
+      const line = omLine(order, state.omLineId);
+      if (!line || !omCanAccess(order) || omCancelled(order)) return;
+      const cross = target.dataset.cross === "1";
+      if (!!state.omTransfer === cross) return;
+      state.omTransfer = cross ? { lineId: line.id, from: `${line.category}（${line.productNumber}）`, reason: "", confirmed: false } : null;
+      const body = target.closest(".modal-body");
+      body.innerHTML = omChoice(order, line);
+      if (window.lucide) window.lucide.createIcons();
+      return;
+    }
+    if (["om-bind-existing", "om-bind-new", "om-bind-back"].includes(action) || action.startsWith("om-reuse")) {
       if (!fxEnabledCustomerSession() || !omCanAccess(order) || omCancelled(order)) throw new Error("当前订单不可申请绑定");
       const line = omLine(order, state.omLineId);
-      const sources = line ? omLineRanges(order, line) : [];
+      const error = omTransferError(line, state.omTransfer);
+      if (action !== "om-bind-back" && error) throw new Error(error);
+      const sources = line ? omLineRanges(order, line, null, null, state.omTransfer) : [];
       if (!sources.length) throw new Error("本明细暂无可用码量");
-      if (action === "om-bind-new") {
+      if (action === "om-reuse-image") {
+        const preview = document.createElement("dialog");
+        preview.className = "om-reuse-image-preview";
+        preview.append(target.querySelector("img").cloneNode());
+        preview.addEventListener("keydown", event => {
+          if (event.key === "Escape") event.stopPropagation();
+        });
+        preview.addEventListener("click", () => preview.close());
+        preview.addEventListener("close", () => preview.remove());
+        document.body.append(preview);
+        preview.showModal();
+        return;
+      }
+      if (["om-reuse", "om-reuse-search", "om-reuse-reset"].includes(action)) {
+        if (action === "om-reuse") state.omReuse = {};
+        state.omReuse.term = action === "om-reuse-search" ? fxRead("om-reuse-search") : "";
+        state.pagination ||= {};
+        state.pagination["reuse-history"] = { page: 1, pageSize: state.pagination["reuse-history"]?.pageSize || 10 };
+        state.modal = "om-reuse";
+        return render();
+      }
+      if (action === "om-reuse-list") {
+        state.omReuse.preview = null;
+        state.omReuse.removing = null;
+        return render();
+      }
+      const preferences = action.startsWith("om-reuse") ? omReusePreferences() : null;
+      const template = preferences
+        ? omReusableProducts(line, preferences).find(item => fxSameId(item.id, target.dataset.id)) : null;
+      if (action.startsWith("om-reuse") && !template) throw new Error("该产品资料已不可用，请重新选择");
+      if (action === "om-reuse-remove") {
+        state.omReuse.removing = template.id;
+        return render();
+      }
+      if (["om-reuse-pin", "om-reuse-unpin", "om-reuse-confirm"].includes(action)) {
+        if (action === "om-reuse-confirm") {
+          if (!fxSameId(template.id, state.omReuse.removing)) return;
+          preferences[template.id] = "removed";
+        } else if (action === "om-reuse-pin") preferences[template.id] = "pinned";
+        else delete preferences[template.id];
+        fxStore.set(`reuse-history:${fxCurrentCustomer().id}`, preferences);
+        if (omReusePreferences()[template.id] !== preferences[template.id]) throw new Error("保存失败，请检查浏览器存储空间");
+        state.omReuse.removing = null;
+        if (action === "om-reuse-confirm") {
+          render();
+        } else {
+          const list = target.closest("[data-reuse-history]");
+          const scroll = list.querySelector(".table-scroll");
+          const pagination = state.pagination["reuse-history"];
+          const pinning = action === "om-reuse-pin";
+          const rows = () => [...scroll.querySelectorAll("tr[data-reuse-id]:not([hidden])")];
+          const positions = new Map(rows().map(row => [row.dataset.reuseId, row.getBoundingClientRect().top]));
+          if (pinning && pagination.page !== 1) {
+            pagination.page = 1;
+            scroll.scrollTop = 0;
+          }
+          scroll.innerHTML = omReuseTable(omTarget(line), omReusableProducts(line, preferences), preferences);
+          normalizeRenderedControls(scroll);
+          numberRenderedTables(scroll);
+          applyRenderedPagination(list);
+          if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+            for (const row of rows()) {
+              const id = row.dataset.reuseId;
+              const offset = positions.get(id) - row.getBoundingClientRect().top;
+              if (offset) row.animate([
+                { transform: `translateY(${offset}px)` }, { transform: "translateY(0)" }
+              ], { duration: 260, easing: "cubic-bezier(.2,.75,.3,1)" });
+              if (pinning && id === target.dataset.id) {
+                row.classList.add("om-pin-arriving");
+                row.addEventListener("animationend", () => row.classList.remove("om-pin-arriving"), { once: true });
+              }
+            }
+          }
+        }
+        return showToast(action === "om-reuse-confirm" ? "已从复用列表移除" : action === "om-reuse-pin" ? "已置顶" : "已取消置顶");
+      }
+      if (action === "om-reuse-view") {
+        state.omReuse.preview = template.id;
+        return render();
+      }
+      if (action === "om-bind-new" || action === "om-reuse-use") {
         const source = sources.reduce((largest, row) => row.amount > largest.amount ? row : largest);
-        return omOpenNewProduct(order, line, Math.min(1000, source.amount), source.range);
+        return omOpenNewProduct(order, line, Math.min(1000, source.amount), source.range, null, template);
       }
       state.modal = action === "om-bind-back" ? "om-bind-choice" : "om-bind";
       return render();
@@ -1123,6 +1357,7 @@ document.addEventListener("click", async event => {
       if (omCancelled(order) && !["om-history", "om-open-line-bindings"].includes(action)) throw new Error("订单已撤销");
       if (action === "om-open-cancel" && omCancelReason(order)) throw new Error(omCancelReason(order));
       state.selectedOrderNo = order.no; state.omLineId = target.dataset.line || null;
+      state.omTransfer = null;
       state.modal = { "om-open-download": "om-download", "om-open-cancel": "om-cancel", "om-history": "om-history", "om-bind": "om-bind", "om-open-line-bindings": "om-line-bindings" }[action];
       if (action === "om-bind" && state.portal === "customer") state.modal = "om-bind-choice";
       return render();
@@ -1144,7 +1379,9 @@ document.addEventListener("click", async event => {
       if (!omCanAccess(order) || omCancelled(order)) throw new Error("订单不可用");
       const line = omLine(order, state.omLineId), amount = Number(fxRead("om-bind-amount"));
       const product = products.find(row => fxSameId(row.id, fxRead("om-bind-product")));
-      const validProduct = product?.status === "已激活" && fxRecordBelongsToCustomer(product, fxCustomerForRecord(order)) && omProductMatches(product, line);
+      const error = omTransferError(line, state.omTransfer);
+      if (error) throw new Error(error);
+      const validProduct = product?.status === "已激活" && fxRecordBelongsToCustomer(product, fxCustomerForRecord(order)) && omProductMatches(product, omTarget(line));
       fxFieldMessage(document.getElementById("om-bind-product-search"), validProduct ? "" : "请选择该客户同一大类的已激活产品");
       omValidateBindAmount(true);
       document.getElementById("om-modal-error").textContent = "";
@@ -1153,7 +1390,7 @@ document.addEventListener("click", async event => {
       if (!proposed) throw new OmFieldError([{selector:"#om-bind-amount", message:"没有可容纳该数量的连续码段，请减少绑定数量"}]);
       if (fxPendingBindRequest(order.no, product.id, product.batch)) throw new Error("该产品在本订单已有待审核的绑定申请");
       const range = proposed.range;
-      bindRequests.unshift({ id: Date.now(), no: fxNextBindRequestNo(), orderNo: order.no, orderLineId: line.id, categoryId: line.categoryId,
+      bindRequests.unshift({ id: Date.now(), no: fxNextBindRequestNo(), orderNo: order.no, orderLineId: line.id, categoryId: omTarget(line).categoryId, transfer: state.omTransfer,
         productId: product.id, customerId: order.customerId, customer: fxCurrentCustomerName(order), product: product.name, batch: product.batch,
         range, amount, status: "待审批", time: omNow(), submittedBy: omActor(), decidedAt: "", operator: "", rejectReason: "" });
       fxSaveBusiness(); state.modal = null; render(); return showToast("绑定申请已提交，等待审核");

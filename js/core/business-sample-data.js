@@ -185,9 +185,9 @@ async function traceRefreshBusinessSamples() {
           oldAccounts.set(customer.account, profile[5]);
           customer.account = profile[5];
         }
-        if (typeof customer.license === "string" || looksSample(customer.license?.name))
+        if (customer.license && (typeof customer.license === "string" || looksSample(customer.license?.name)))
           customer.license = "企业资料已归档";
-        if (typeof customer.legalId === "string" || looksSample(customer.legalId?.name))
+        if (customer.legalId && (typeof customer.legalId === "string" || looksSample(customer.legalId?.name)))
           customer.legalId = "身份资料已归档";
       });
       products.forEach((product, index) => {

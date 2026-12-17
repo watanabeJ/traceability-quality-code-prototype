@@ -141,6 +141,8 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     files: { product: ["产品主图.jpg"], company: ["营业执照.pdf", "资质证明.pdf"], production: ["生产环境.jpg"], quality: [`${product.batch}_产品检测报告.pdf`], trace: [] },
   });
   function fxCompleteProductDetails(product) {
+    // Empty fields in saved customer forms are intentional, including cleared batch data.
+    if (product.detailsUpdatedAt && product.details) return fxNormalizeDetails(product.details);
     const customer = fxCustomerForRecord(product);
     const company = customer?.name || product.company || "示例生产企业";
     const shortCompany = company.replace(/有限责任公司|股份有限公司|有限公司|科技公司|公司/g, "") || company;
@@ -274,10 +276,12 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     }));
     if (Array.isArray(saved)) list.splice(0, list.length, ...saved);
   }
-  Object.keys(fxBusinessStorage).forEach(name => {
-    const list = { customers, orders, codeBatches, bindRequests, products, withdrawals, messages }[name];
-    fxRestoreList(name, list);
-  });
+  function fxReloadBusinessLists() {
+    for (const [name, list] of Object.entries({ customers, orders, codeBatches, bindRequests, products, withdrawals, messages })) {
+      fxRestoreList(name, list);
+    }
+  }
+  fxReloadBusinessLists();
   if (messages.some(item => ["码段分配通知", "订单创建通知"].includes(item.type))) {
     messages.splice(0, messages.length, ...messages.filter(item => !["码段分配通知", "订单创建通知"].includes(item.type)));
     fxStore.set(fxBusinessStorage.messages, messages);
@@ -417,6 +421,31 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     if (linkedCustomer) return linkedCustomer;
     return customers.find(item => [record.customer, record.company, record.recipient].includes(item.name)) || null;
   }
+  function fxCodeBindingAt(order, serial) {
+    if (!order) return { activation: null, reset: false };
+    const matches = (order.activations || []).filter(row => row.range && fxCodeInRange(serial, row.range));
+    const activation = matches.sort((a, b) => {
+      const time = row => String(row.resetTime || row.time || "");
+      return time(b).localeCompare(time(a)) || Number(a.status === "已重置") - Number(b.status === "已重置");
+    })[0] || null;
+    if (activation?.status === "已重置") return { activation, reset: true };
+    // Older withdrawals can carry the completed ranges without a reset activation.
+    const reset = withdrawals.some(item => {
+      if (item.status !== "已通过") return false;
+      const segments = item.resetSegments?.length ? item.resetSegments : item.segments || [];
+      const segment = segments.find(row => row.orderNo === order.no && fxCodeInRange(serial, row.range));
+      if (segments.length && !segment) return false;
+      if (!segments.length && item.orderNo !== order.no) {
+        if (item.orderNo || order.lines || !fxRecordBelongsToCustomer(item, fxCustomerForRecord(order))) return false;
+      }
+      if (!segment && !item.resetRanges?.length) return false;
+      if (item.resetRanges?.length && !item.resetRanges.some(range => fxCodeInRange(serial, range))) return false;
+      if (!activation) return true;
+      if (segment?.activationId && activation.activationId) return segment.activationId === activation.activationId;
+      return String(item.decidedAt || item.time || "") >= String(activation.time || "");
+    });
+    return { activation, reset };
+  }
   function fxCurrentCustomerName(record) {
     return fxCustomerForRecord(record)?.name || record?.customer || record?.company || "";
   }
@@ -517,8 +546,8 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
   customers.forEach((item, index) => Object.assign(item, {
     id: item.id || index + 1,
     password: item.password || "Trace@2026",
-    license: item.license || "已上传",
-    legalId: item.legalId || "已上传",
+    license: item.license || "",
+    legalId: item.legalId || "",
   }));
   orders.forEach(fxNormalizeAllocationOrder);
   if (fxCodeBatchMigrationChanged) {
@@ -1065,7 +1094,7 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
       normalizedDetails.productName = product.name;
       normalizedDetails.batch = product.batch;
       normalizedDetails.category = product.category || normalizedDetails.category || "";
-      if (customer) normalizedDetails.companyName = customer.name;
+      if (customer && !product.detailsUpdatedAt) normalizedDetails.companyName = customer.name;
       if (JSON.stringify(normalizedDetails) !== previousDetails) changed = true;
     });
     orders.forEach(order => {
@@ -1168,7 +1197,8 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     }
     fxStore.set(markerKey, fxRelationshipConsistencyVersion);
   }
-  fxEnsureRelationshipConsistency();
+  // Public scans must not write earlier business snapshots back during an approval.
+  if (entryPortal !== "scan") fxEnsureRelationshipConsistency();
   let fxLegacyBatchLinksChanged = false;
   orders.forEach((order, index) => {
     if (order.codeFormat === "random16") return;
@@ -1239,7 +1269,7 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     });
   });
   const fxActivationStatisticsChanged = fxReconcileActivationStatistics();
-  if (fxLegacyBatchLinksChanged || fxActivationIdsChanged || fxWithdrawalActivationIdsChanged || fxActivationIdentityChanged || fxActivationStatisticsChanged) {
+  if (entryPortal !== "scan" && (fxLegacyBatchLinksChanged || fxActivationIdsChanged || fxWithdrawalActivationIdsChanged || fxActivationIdentityChanged || fxActivationStatisticsChanged)) {
     fxStore.set(fxBusinessStorage.codeBatches, codeBatches);
     fxStore.set(fxBusinessStorage.orders, orders);
     fxStore.set(fxBusinessStorage.products, products);
@@ -1255,6 +1285,13 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     });
   }
   function fxSaveBusiness() {
+    // A background tab may render before receiving the completed withdrawal's storage events.
+    const savedWithdrawals = fxStore.get(fxBusinessStorage.withdrawals, []);
+    if (savedWithdrawals.some(saved => saved.status === "已通过" &&
+      !withdrawals.some(item => fxSameId(item.id, saved.id) && item.status === "已通过"))) {
+      fxReloadBusinessLists();
+      return;
+    }
     orders.forEach(order => {
       const customer = fxCustomerForRecord(order);
       if (!customer) return;
@@ -1289,6 +1326,7 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
   }
   window.addEventListener("storage", event => {
     if (!event.key?.startsWith("copy-20261022:")) return;
+    if (localStorage.getItem(event.key) !== event.newValue) return;
     // Bootstrap restores the latest lists before its first render. Do not let
     // another tab's initialization replace lists while fixtures are being built.
     if (!window.TRACE_APP_READY) return;
@@ -1728,7 +1766,7 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     const source = fxOrderFreeRanges(order, excludeProductId, excludeBindRequestId).find(item => item.amount >= needed);
     return source ? fxRequestedRange(source.range, needed) : "";
   }
-  function fxOrderFreeRanges(order, excludeProductId = null, excludeBindRequestId = null) {
+  function fxOrderFreeRanges(order, excludeProductId = null, excludeBindRequestId = null, unusedOnly = false) {
     const allocationSegments = fxOrderAllocationSegments(order);
     if (!allocationSegments.length) return [];
     const reservedRows = [
@@ -1736,7 +1774,7 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
       ...bindRequests.filter(request => request.orderNo === order.no && request.status === "待审批" && request.range && !fxSameId(request.id, excludeBindRequestId)).map(request => ({ range: request.range, status: "有效" })),
     ];
     return allocationSegments.flatMap(segment => {
-      const occupied = [...(order.activations || []), ...reservedRows].filter(row => row.status !== "已重置" && row.range).map(row => {
+      const occupied = [...(order.activations || []), ...reservedRows].filter(row => (unusedOnly || row.status !== "已重置") && row.range).map(row => {
         const [rowStartCode, rowEndCode] = String(row.range).split("–");
         const rowStart = fxParseCode(rowStartCode); const rowEnd = fxParseCode(rowEndCode);
         return rowStart && rowEnd && rowStart.prefix === segment.start.prefix && rowEnd.prefix === segment.start.prefix
@@ -1773,16 +1811,19 @@ const fxToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shangha
     if (!start || !end || start.prefix !== end.prefix || !Number.isSafeInteger(requestedAmount) || requestedAmount < 1 || requestedAmount > end.number - start.number + 1) return "";
     return `${fxCodeAt(start, start.number)}–${fxCodeAt(start, start.number + requestedAmount - 1)}`;
   }
-  function fxRequestedRangeIsAvailable(order, sourceRange, requestedRange, amount, excludeProductId = null, excludeBindRequestId = null) {
+  function fxRequestedRangeIsAvailable(order, sourceRange, requestedRange, amount, excludeProductId = null, excludeBindRequestId = null, transfer = null) {
     const availableAmount = fxOrderAvailableAmount(order, excludeProductId);
-    if (!Number.isSafeInteger(Number(amount)) || Number(amount) < 1 || Number(amount) > availableAmount) return false;
-    const source = fxOrderFreeRanges(order, excludeProductId, excludeBindRequestId).find(item => item.range === sourceRange);
+    if (!Number.isSafeInteger(Number(amount)) || Number(amount) < 1 || (!transfer && Number(amount) > availableAmount)) return false;
+    const source = fxOrderFreeRanges(order, excludeProductId, excludeBindRequestId, !!transfer).find(item =>
+      transfer ? fxCodeRangeContains(item.range, requestedRange) && fxCodeRangeContains(item.range, sourceRange) : item.range === sourceRange);
+    if (transfer) return !!source && fxRequestedRange(sourceRange, Number(amount)) === requestedRange;
     return Boolean(source && Number(amount) <= source.amount && fxRequestedRange(source.range, Number(amount)) === requestedRange);
   }
   function fxBindingRequestRangeIsAvailable(order, request) {
     if (!order || order.allocationStatus === "已撤销" || !request) return false;
     const requestedRange = String(request.range || "");
     const amount = Number(request.amount || 0);
+    if (request.transfer) return fxRequestedRangeIsAvailable(order, requestedRange, requestedRange, amount, null, request.id, request.transfer);
     return fxOrderFreeRanges(order, null, request.id).some(source =>
       amount > 0 && amount <= source.amount && fxRequestedRange(source.range, amount) === requestedRange
     );

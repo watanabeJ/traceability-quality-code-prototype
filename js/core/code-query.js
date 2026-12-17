@@ -10,15 +10,7 @@ function fxCodeQueryWithdrawalRanges(item, orderNo) {
 function fxCodeQueryStatus(result) {
   if (omCancelled(result.order)) return { label: "订单已撤销", tone: "danger" };
   const serial = String(result.sequence);
-  const latestActivationTime = String(result.activation?.time || "");
-  const reset = withdrawals.some(item => {
-    if (item.status !== "已通过" || !fxWithdrawalMatchesProduct(item, result.product)) return false;
-    const ranges = fxCodeQueryWithdrawalRanges(item, result.order.no);
-    const withdrawalTime = String(item.decidedAt || item.time || "");
-    return (!latestActivationTime || !withdrawalTime || withdrawalTime >= latestActivationTime)
-      && ranges.some(range => fxCodeInRange(serial, range));
-  });
-  if (reset || result.activation?.status === "已重置") return { label: "产品绑定已撤回", tone: "warning" };
+  if (result.reset) return { label: "产品绑定已撤回", tone: "warning" };
   if (result.activation) return { label: "已绑定产品", tone: "success" };
   if (result.requests.some(item => item.status === "待审批" && item.range && fxCodeInRange(serial, item.range))) return { label: "绑定审核中", tone: "warning" };
   return { label: "尚未绑定", tone: "neutral" };
@@ -42,10 +34,7 @@ async function fxCodeQueryFind(code) {
 
     const sequence = line.first + offset;
     const activations = order.activations || [];
-    const activation = activations
-      .filter(item => item.range && fxCodeInRange(String(sequence), item.range))
-      .sort((left, right) => String(left.time || "").localeCompare(String(right.time || "")))
-      .at(-1) || null;
+    const { activation, reset } = fxCodeBindingAt(order, String(sequence));
     const product = activation ? fxProductForRecord({
       productId: activation.productId,
       product: activation.product,
@@ -86,7 +75,7 @@ async function fxCodeQueryFind(code) {
     return {
       code, order, line, sequence, product, activation, requests,
       customer: fxCustomerForRecord(order),
-      status: fxCodeQueryStatus({ order, sequence, product, activation, requests }),
+      status: fxCodeQueryStatus({ order, sequence, reset, activation, requests }),
       history: codeHistory.filter(item => item.time).sort((left, right) => String(left.time).localeCompare(String(right.time))),
       scans: fxStore.get("trace-scan-records-v2", {})[code] || { count: 0, times: [] },
     };
@@ -97,14 +86,23 @@ async function fxCodeQueryFind(code) {
 
 function fxCodeQueryPage() {
   const result = state.codeQueryResult;
-  const form = `<section class="detail-section code-query-form"><div class="code-query-inputs"><label class="field"><span>前 8 位</span><input id="code-query-prefix" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="版本号 + 公司号 + 产品号" value="${fxEscape(state.codeQueryPrefix || "")}"></label><span class="code-query-divider">-</span><label class="field"><span>后 8 位</span><input id="code-query-suffix" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="随机码" value="${fxEscape(state.codeQuerySuffix || "")}"></label><button type="button" class="button primary" data-action="cq-search" ${state.codeQueryLoading ? "disabled" : ""}>${icon("search", "")}查询</button><button type="button" class="button" data-action="cq-reset">重置</button></div><p class="field-help">输入二维码前后两段各 8 位数字。</p>${state.codeQueryError ? `<p class="danger-text" role="alert">${fxEscape(state.codeQueryError)}</p>` : ""}</section>`;
-  if (!result) return `<div class="page code-query-page">${pageHeader("单码查询", "查看二维码的归属、绑定状态和操作记录")}${form}<div class="empty"><div><div class="empty-icon">${icon("scan-search", "⌕")}</div><h3>输入完整的 16 位码</h3><p>查询后可查看所属客户、产品大类、订单和扫码记录。</p></div></div></div>`;
+  const form = `<section class="detail-section code-query-form"><div class="code-query-inputs">
+    <label class="field"><span>溯源码</span><input id="code-query-full" inputmode="numeric" autocomplete="off" placeholder="请输入或粘贴完整的 16 位溯源码" value="${fxEscape(state.codeQueryValue)}"></label>
+    <button type="button" class="button primary" data-action="cq-search" ${state.codeQueryLoading ? "disabled" : ""}>${icon("search", "")}查询</button>
+    <button type="button" class="button" data-action="cq-reset">重置</button></div>
+    ${state.codeQueryError ? `<p class="danger-text" role="alert">${fxEscape(state.codeQueryError)}</p>` : ""}</section>`;
+  if (!result) {
+    const sample = typeof traceDemoMarker !== "undefined" && fxStore.get(traceDemoMarker)?.samples?.active?.code;
+    const example = sample && /^\d{16}$/.test(sample) ? `<p>示例码　<button class="text-action mono" data-action="cq-example">${sample}</button></p>` : "";
+    return `<div class="page code-query-page">${pageHeader("单码查询", "查看二维码的归属、绑定状态和操作记录")}${form}<div class="empty"><div><div class="empty-icon">${icon("scan-search", "⌕")}</div><h3>输入完整的 16 位码</h3>${example}</div></div></div>`;
+  }
 
-  const customer = result.customer;
+  const customer = fxCustomerForRecord(result.order);
   const product = result.product;
   const fields = [
     ["溯源码", result.code, false, "code-query-wide"],
     ["当前状态", `<span class="status ${result.status.tone}">${result.status.label}</span>`, true],
+    ...(customer?.status === "禁用" && result.status.label === "已绑定产品" ? [["扫码展示", "客户已禁用，扫码展示已暂停"]] : []),
     ["累计扫码次数", `${formatNumber(result.scans.count || 0)} 次`],
     ["客户名称", customer?.name || result.order.customer || "—", false, "code-query-wide code-query-row-start"],
     ["公司号", result.order.companyNumber || "—"],
@@ -112,8 +110,12 @@ function fxCodeQueryPage() {
     ["订单号", result.order.no, false, "code-query-wide code-query-row-start"],
     ["序号", result.sequence, false, "code-query-wide"],
     ["绑定产品", product?.name || result.activation?.product || "—", false, "code-query-wide code-query-row-start"],
-    ["产品大类", result.line.category || "—"],
-    ["产品号", result.line.productNumber || "—"],
+    ["原产品大类", result.line.category || "—"],
+    ["原产品号", result.line.productNumber || "—"],
+    ...(product && result.status.label === "已绑定产品" ? [
+      ["实际绑定大类", product.category || "—"],
+      ["绑定类型", result.activation?.transfer ? "跨品类绑定" : "原品类绑定"],
+    ] : []),
   ];
   const scanRecords = Array.isArray(result.scans.records)
     ? result.scans.records
@@ -143,10 +145,9 @@ function fxCodeQueryRefresh() {
   const error = nextPage.querySelector('[role="alert"]');
   if (error) form.append(error);
   page.setAttribute("aria-busy", String(state.codeQueryLoading));
-  page.querySelectorAll("#code-query-prefix, #code-query-suffix").forEach(input => {
-    input.disabled = state.codeQueryLoading;
-    input.value = input.id === "code-query-prefix" ? state.codeQueryPrefix : state.codeQuerySuffix;
-  });
+  const input = form.querySelector("#code-query-full");
+  input.disabled = state.codeQueryLoading;
+  input.value = state.codeQueryValue;
   form.querySelector('[data-action="cq-search"]').disabled = state.codeQueryLoading;
   // Keep the previous result in place until the lookup completes.
   if (!state.codeQueryLoading) {
@@ -170,7 +171,8 @@ function fxInstallCodeQuery() {
   pageTitles["ops:code-query"] = "溯源质控码平台 · 单码查询";
   const queryIndex = nav.ops.findIndex(item => item[0] === "code-query");
   if (queryIndex >= 0) nav.ops.splice(queryIndex, 1);
-  Object.assign(state, { codeQueryPrefix: "", codeQuerySuffix: "", codeQueryResult: null, codeQueryError: "", codeQueryLoading: false });
+  const resetQuery = () => Object.assign(state, { codeQueryValue: "", codeQueryResult: null, codeQueryError: "", codeQueryLoading: false });
+  resetQuery();
 
   const originalOrders = opsOrders;
   opsOrders = () => {
@@ -223,8 +225,13 @@ function fxInstallCodeQuery() {
     }
   }, true);
   document.addEventListener("input", event => {
-    if (event.target.id === "code-query-prefix") state.codeQueryPrefix = event.target.value = event.target.value.replace(/\D/g, "").slice(0, 8);
-    if (event.target.id === "code-query-suffix") state.codeQuerySuffix = event.target.value = event.target.value.replace(/\D/g, "").slice(0, 8);
+    if (event.target.id !== "code-query-full") return;
+    state.codeQueryValue = event.target.value = event.target.value.replace(/\s/g, "");
+    if (state.codeQueryError || state.codeQueryResult) {
+      state.codeQueryError = "";
+      state.codeQueryResult = null;
+      fxCodeQueryRefresh();
+    }
   });
   window.addEventListener("keydown", event => {
     if (event.key === "Enter" && event.target.dataset.paginationPageInput === "cq-scans" && state.modal === "cq-query") {
@@ -232,7 +239,7 @@ function fxInstallCodeQuery() {
       event.stopImmediatePropagation();
       return updateScanPage(Number(event.target.value), state.pagination["cq-scans"].pageSize);
     }
-    if (event.key === "Enter" && event.target.matches("#code-query-prefix, #code-query-suffix")) {
+    if (event.key === "Enter" && !event.isComposing && event.target.id === "code-query-full") {
       event.preventDefault();
       document.querySelector('[data-action="cq-search"]')?.click();
     }
@@ -247,7 +254,8 @@ function fxInstallCodeQuery() {
       fxCodeQueryRequestId++;
       state.pagination ||= {};
       state.pagination["cq-scans"] = { page: 1, pageSize: 10 };
-      Object.assign(state, { modal: "cq-query", codeQueryPrefix: "", codeQuerySuffix: "", codeQueryResult: null, codeQueryError: "", codeQueryLoading: false });
+      resetQuery();
+      state.modal = "cq-query";
       return render();
     }
     if (target.dataset.action === "cq-order" || target.dataset.action === "cq-preview") {
@@ -269,16 +277,16 @@ function fxInstallCodeQuery() {
     if (state.modal !== "cq-query") return;
     if (target.dataset.action === "cq-reset") {
       fxCodeQueryRequestId++;
-      Object.assign(state, { codeQueryPrefix: "", codeQuerySuffix: "", codeQueryResult: null, codeQueryError: "", codeQueryLoading: false });
+      resetQuery();
       return fxCodeQueryRefresh();
     }
     if (state.codeQueryLoading) return;
+    if (target.dataset.action === "cq-example") state.codeQueryValue = target.textContent.trim();
     state.codeQueryError = "";
-    const prefix = String(state.codeQueryPrefix || "").trim();
-    const suffix = String(state.codeQuerySuffix || "").trim();
-    if (!/^\d{8}$/.test(prefix) || !/^\d{8}$/.test(suffix)) {
+    const code = state.codeQueryValue;
+    if (!/^\d{16}$/.test(code)) {
       state.codeQueryResult = null;
-      state.codeQueryError = "请输入完整的前 8 位和后 8 位数字。";
+      state.codeQueryError = "请输入 16 位纯数字溯源码。";
       return fxCodeQueryRefresh();
     }
     const requestId = ++fxCodeQueryRequestId;
@@ -286,7 +294,6 @@ function fxInstallCodeQuery() {
     state.codeQueryLoading = true;
     fxCodeQueryRefresh();
     try {
-      const code = `${prefix}${suffix}`;
       const result = await fxCodeQueryFind(code);
       if (!isCurrent()) return;
       state.pagination["cq-scans"] = { page: 1, pageSize: state.pagination["cq-scans"]?.pageSize || 10 };

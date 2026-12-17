@@ -189,15 +189,10 @@ function fxInstallCustomerManagement() {
       return fxModalShell("修改记录", customer.name, fxCustomerHistory(customer), '<button class="button" data-action="close-modal">关闭</button>', true);
     }
     const markup = originalModal();
-    if (state.modal !== "fx-customer") return markup;
+    if (state.modal !== "fx-customer" || state.selectedCustomerId != null) return markup;
     const root = document.createElement("div");
     root.innerHTML = markup;
-    const customer = customers.find(item => item.id === state.selectedCustomerId);
-    if (customer) {
-      root.querySelector("#fx-customer-name")?.closest(".field")?.insertAdjacentHTML("afterend", fxReadonlyCompanyFields(customer));
-    } else {
-      root.querySelector(".form-grid").insertAdjacentHTML("afterbegin", fxCompanyFields(null));
-    }
+    root.querySelector(".form-grid").insertAdjacentHTML("afterbegin", fxCompanyFields(null));
     return root.innerHTML;
   };
   fxSearchFilters["cm-company-search"] = "customerNumberFilter";
@@ -236,6 +231,19 @@ document.addEventListener("click", async event => {
   event.preventDefault();
   event.stopImmediatePropagation();
   if (entryPortal !== "ops" || !fxEnabledOperatorSession()) return showToast("当前账号无权执行此操作");
+  if (action === "cm-toggle-password-edit") {
+    const fields = document.getElementById("fx-customer-password-fields");
+    const opening = fields.hidden;
+    fields.hidden = fields.disabled = !opening;
+    target.setAttribute("aria-expanded", String(opening));
+    target.textContent = opening ? "取消" : "修改密码";
+    if (opening) fields.querySelector("input").focus();
+    else fields.querySelectorAll("input").forEach(input => {
+      input.value = "";
+      fxFieldMessage(input, "");
+    });
+    return;
+  }
   if (action === "cm-open-shared") { state.sharedNumberAdding = false; state.sharedNumberDraft = ""; state.modal = "cm-shared"; return render(); }
   if (action === "cm-start-add-shared") {
     const body = document.querySelector(".shared-number-table tbody");
@@ -289,37 +297,45 @@ document.addEventListener("click", async event => {
     return showToast("客户列表已导出");
   }
   if (fxCustomerSaving) return;
-  let customer = customers.find(item => item.id === state.selectedCustomerId);
+  const customerId = state.selectedCustomerId;
+  let customer = customers.find(item => item.id === customerId);
   const number = fxRead("fx-company-number"), type = fxRead("fx-company-mode");
   const form = target.closest(".modal");
   form.querySelector("[data-save-error]")?.remove();
   form.querySelectorAll("[data-customer-validation]").forEach(input => fxSyncCustomerValidation(input, true));
-  fxFieldMessage(form.querySelector("#fx-customer-name"), fxOperatorNameError(fxRead("fx-customer-name")).replace(/用户名/g, "客户名称"));
   const numberInput = form.querySelector("#fx-company-number");
   const numberError = fxCompanyNumberError(number, type, customer);
   fxFieldMessage(numberInput, numberError);
-  if (!customer) fxValidateAccountPasswords("fx-customer");
+  const changingPassword = form.querySelector("#fx-customer-password-fields")?.disabled === false;
+  if (changingPassword) {
+    fxValidateAccountPasswords("fx-customer-edit");
+  } else if (!customer) {
+    fxFieldMessage(form.querySelector("#fx-customer-password"), fxRegistrationPasswordError(fxRead("fx-customer-password")));
+  }
   const license = form.querySelector("#fx-customer-license"), legal = form.querySelector("#fx-customer-legal");
   const licenseFile = license.files[0], legalFile = legal.files[0];
-  for (const [input, label] of [[license, "营业执照"], [legal, "法人身份证"]]) {
+  for (const input of [license, legal]) {
     const file = input.files[0];
     let error = "";
-    if (!file && !customer) error = `请上传${label}`;
-    else if (file && !(file.type.startsWith("image/") || file.type === "application/pdf" || /\.pdf$/i.test(file.name))) error = "证照文件仅支持图片或 PDF";
+    if (file && !(file.type.startsWith("image/") || file.type === "application/pdf" || /\.pdf$/i.test(file.name))) error = "证照文件仅支持图片或 PDF";
     else if (file && file.size > 10 * 1024 * 1024) error = `文件大小不能超过 10 MB：${file.name}`;
     fxFieldMessage(input, error);
   }
   if (fxFocusInvalid(form) || numberError) return;
   const draft = { name: fxRead("fx-customer-name"), account: customer?.account || fxRead("fx-customer-account"), phone: fxRead("fx-customer-phone").replace(/\s+/g, ""), companyNumber: number, companyNumberType: type };
-  const password = customer?.password || fxRead("fx-customer-password");
+  const password = fxRead(changingPassword ? "fx-customer-edit-password" : "fx-customer-password");
   fxCustomerSaving = true;
   try {
     const attachment = async file => ({ name: file.name, type: file.type || fxFileType(file.name), size: file.size, src: await fxReadFileData(file) });
-    draft.license = licenseFile ? await attachment(licenseFile) : customer?.license;
-    draft.legalId = legalFile ? await attachment(legalFile) : customer?.legalId;
+    if (licenseFile) draft.license = await attachment(licenseFile);
+    if (legalFile) draft.legalId = await attachment(legalFile);
     const latest = fxStore.get(fxBusinessStorage.customers, customers);
     customers.splice(0, customers.length, ...latest);
-    customer = customers.find(item => item.id === state.selectedCustomerId);
+    if (!form.isConnected) return;
+    customer = customers.find(item => item.id === customerId);
+    if (customerId != null && !customer) return showToast("客户账号不存在");
+    draft.license ??= customer?.license || "";
+    draft.legalId ??= customer?.legalId || "";
     const latestOrders = fxStore.get(fxBusinessStorage.orders, orders);
     orders.splice(0, orders.length, ...latestOrders);
     const conflict = fxCompanyNumberError(number, type, customer);
@@ -337,6 +353,7 @@ document.addEventListener("click", async event => {
       });
       fxLogCustomerChanges(customer, draft);
       Object.assign(customer, draft, { hasCreatedOrder: fxHasCustomerOrders(customer) });
+      if (changingPassword) customer.password = password;
       for (const [list, field] of [[products, "company"], [bindRequests, "customer"], [withdrawals, "customer"], [messages, "customer"]]) {
         list.forEach(record => { if (fxSameId(record.customerId, customer.id) || (!record.customerId && record[field] === previousName)) Object.assign(record, { customerId: customer.id, [field]: customer.name }); });
       }
